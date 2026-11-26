@@ -56,11 +56,71 @@ export abstract class Page {
         this.vdom.replace(document.documentElement);
         keepNextHeadMarker && this.restoreNextHeadMarker();
         Header.onDomReplaced();
-        // 还原标题
-        title && !title.includes("404") && (document.title = title);
+        // 还原标题（过滤 404 及新版 CSR 占位标题，避免覆盖旧版默认标题）
+        title && !title.includes("404") && !title.includes("视频去哪了呢") && (document.title = title);
         setTimeout(() => this.loadedCallback());
     }
-    /** 清理已提前执行的新版页面全局运行时残留（如新版 Vue、VueRouter、UserStatus），防止旧版 vendor.js 触发 Cannot redefine property: $router 等冲突 */
+    /** 解除新版 Vue 实例树上的 vue-meta，防止 $destroy() 后触发 50ms 定时器清空 document.title 与 [data-vue-meta] */
+    protected disarmModernVueMeta(root: any) {
+        if (!root) return;
+        const noopMeta = () => ({
+            refresh: () => ({}),
+            inject: () => ({}),
+            pause: () => { },
+            resume: () => { },
+        });
+        const disarmPrototype = (proto: any) => {
+            if (!proto) return;
+            try {
+                if ('$meta' in proto) {
+                    Object.defineProperty(proto, '$meta', {
+                        configurable: true,
+                        writable: true,
+                        value: noopMeta,
+                    });
+                }
+            } catch (e) { }
+        };
+        const visited = new WeakSet<object>();
+        const stack: any[] = [root];
+        while (stack.length) {
+            const node = stack.pop();
+            if (!node || typeof node !== 'object' || visited.has(node)) continue;
+            visited.add(node);
+            try {
+                node._hasMetaInfo = false;
+            } catch (e) { }
+            try {
+                if ('_vueMeta' in node) {
+                    node._vueMeta = null;
+                }
+            } catch (e) { }
+            try {
+                Object.defineProperty(node, '$meta', {
+                    configurable: true,
+                    writable: true,
+                    value: noopMeta,
+                });
+            } catch (e) { }
+            try {
+                let proto = Object.getPrototypeOf(node);
+                let depth = 0;
+                while (proto && proto !== Object.prototype && depth++ < 6) {
+                    disarmPrototype(proto);
+                    proto = Object.getPrototypeOf(proto);
+                }
+                disarmPrototype(node.constructor?.prototype);
+            } catch (e) { }
+            if (Array.isArray(node.$children)) {
+                for (const child of node.$children) {
+                    if (child && !visited.has(child)) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+    }
+    /** 清理已提前执行的新版页面全局运行时残留（如新版 Vue、VueRouter、vue-meta、UserStatus），防止旧版 vendor.js 冲突或销毁回马枪清空标题 */
     protected cleanupModernRuntime() {
         const win = <any>window;
         try {
@@ -75,6 +135,9 @@ export abstract class Page {
                             vm.$router.go = () => { };
                         } catch (e) { }
                     }
+                    // 必须在 $destroy() 前解除新版 vue-meta，否则其 destroyed 钩子的 50ms setInterval 会在 DOM 替换后把 document.title 置空
+                    this.disarmModernVueMeta(vm.$root);
+                    this.disarmModernVueMeta(vm);
                     try {
                         vm.$destroy?.();
                     } catch (e) { }
@@ -91,6 +154,18 @@ export abstract class Page {
                 try {
                     if (win.Vue.prototype) {
                         win.Vue.prototype.$mount = function () { return this; };
+                        if ('$meta' in win.Vue.prototype) {
+                            Object.defineProperty(win.Vue.prototype, '$meta', {
+                                configurable: true,
+                                writable: true,
+                                value: () => ({
+                                    refresh: () => ({}),
+                                    inject: () => ({}),
+                                    pause: () => { },
+                                    resume: () => { },
+                                }),
+                            });
+                        }
                     }
                 } catch (e) { }
                 Reflect.deleteProperty(window, 'Vue');

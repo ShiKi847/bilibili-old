@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili 旧播放页
 // @namespace    MotooriKashin
-// @version      10.13.15-c3dd748427ccbbefce8d3423714030e5ad97afd7
+// @version      10.13.16-c3dd748427ccbbefce8d3423714030e5ad97afd7
 // @description  恢复Bilibili旧版页面，为了那些念旧的人。
 // @author       MotooriKashin, wly5556, FMPeach, ShiKi847
 // @homepage     https://github.com/ShiKi847/bilibili-old
@@ -28109,10 +28109,78 @@ const MODULES = `
       this.vdom.replace(document.documentElement);
       keepNextHeadMarker && this.restoreNextHeadMarker();
       Header.onDomReplaced();
-      title && !title.includes("404") && (document.title = title);
+      title && !title.includes("404") && !title.includes("视频去哪了呢") && (document.title = title);
       setTimeout(() => this.loadedCallback());
     }
-    /** 清理已提前执行的新版页面全局运行时残留（如新版 Vue、VueRouter、UserStatus），防止旧版 vendor.js 触发 Cannot redefine property: \$router 等冲突 */
+    /** 解除新版 Vue 实例树上的 vue-meta，防止 \$destroy() 后触发 50ms 定时器清空 document.title 与 [data-vue-meta] */
+    disarmModernVueMeta(root) {
+      var _a3;
+      if (!root) return;
+      const noopMeta = () => ({
+        refresh: () => ({}),
+        inject: () => ({}),
+        pause: () => {
+        },
+        resume: () => {
+        }
+      });
+      const disarmPrototype = (proto) => {
+        if (!proto) return;
+        try {
+          if ("\$meta" in proto) {
+            Object.defineProperty(proto, "\$meta", {
+              configurable: true,
+              writable: true,
+              value: noopMeta
+            });
+          }
+        } catch (e) {
+        }
+      };
+      const visited = /* @__PURE__ */ new WeakSet();
+      const stack = [root];
+      while (stack.length) {
+        const node = stack.pop();
+        if (!node || typeof node !== "object" || visited.has(node)) continue;
+        visited.add(node);
+        try {
+          node._hasMetaInfo = false;
+        } catch (e) {
+        }
+        try {
+          if ("_vueMeta" in node) {
+            node._vueMeta = null;
+          }
+        } catch (e) {
+        }
+        try {
+          Object.defineProperty(node, "\$meta", {
+            configurable: true,
+            writable: true,
+            value: noopMeta
+          });
+        } catch (e) {
+        }
+        try {
+          let proto = Object.getPrototypeOf(node);
+          let depth = 0;
+          while (proto && proto !== Object.prototype && depth++ < 6) {
+            disarmPrototype(proto);
+            proto = Object.getPrototypeOf(proto);
+          }
+          disarmPrototype((_a3 = node.constructor) == null ? void 0 : _a3.prototype);
+        } catch (e) {
+        }
+        if (Array.isArray(node.\$children)) {
+          for (const child of node.\$children) {
+            if (child && !visited.has(child)) {
+              stack.push(child);
+            }
+          }
+        }
+      }
+    }
+    /** 清理已提前执行的新版页面全局运行时残留（如新版 Vue、VueRouter、vue-meta、UserStatus），防止旧版 vendor.js 冲突或销毁回马枪清空标题 */
     cleanupModernRuntime() {
       const win = window;
       try {
@@ -28130,6 +28198,8 @@ const MODULES = `
               } catch (e) {
               }
             }
+            this.disarmModernVueMeta(vm.\$root);
+            this.disarmModernVueMeta(vm);
             try {
               (_a3 = vm.\$destroy) == null ? void 0 : _a3.call(vm);
             } catch (e) {
@@ -28149,6 +28219,20 @@ const MODULES = `
               win.Vue.prototype.\$mount = function() {
                 return this;
               };
+              if ("\$meta" in win.Vue.prototype) {
+                Object.defineProperty(win.Vue.prototype, "\$meta", {
+                  configurable: true,
+                  writable: true,
+                  value: () => ({
+                    refresh: () => ({}),
+                    inject: () => ({}),
+                    pause: () => {
+                    },
+                    resume: () => {
+                    }
+                  })
+                });
+              }
             }
           } catch (e) {
           }
@@ -42228,6 +42312,8 @@ const MODULES = `
     detailPromise;
     /** 销毁标记，当前已不是av页，部分回调禁止生效 */
     destroy = false;
+    /** 标题同步代数，防止切视频或跳转番剧后旧定时器回写过期标题 */
+    titleSyncToken = 0;
     /** 合作UP主模式 */
     _isStaffMode = false;
     /** 同步合集面板UI（切P重载播放器后需重新应用） */
@@ -42397,10 +42483,40 @@ const MODULES = `
         }
       };
     }
+    /** 同步视频页标签标题，并在挂载后做一次兜底校正（兼容后台标签页与延迟注入时序） */
+    syncDocumentTitle(rawTitle) {
+      if (this.destroy) return;
+      const cleanTitle = typeof rawTitle === "string" ? rawTitle.trim() : "";
+      if (!cleanTitle) return;
+      const fullTitle = \`\${cleanTitle}_哔哩哔哩 (゜-゜)つロ 干杯~-bilibili\`;
+      const token = ++this.titleSyncToken;
+      document.title = fullTitle;
+      const ensureTitle = () => {
+        var _a3, _b2;
+        if (this.destroy || token !== this.titleSyncToken) return;
+        const cur = document.title.trim();
+        if (!cur || cur === "哔哩哔哩 (゜-゜)つロ 干杯~-bilibili" || cur.includes("视频去哪了呢")) {
+          document.title = fullTitle;
+        }
+        const vue = (_a3 = document.querySelector("#app")) == null ? void 0 : _a3.__vue__;
+        if (vue && ((_b2 = vue.videoData) == null ? void 0 : _b2.title) && typeof vue.\$meta === "function" && document.querySelectorAll("[data-vue-meta]").length === 0) {
+          try {
+            vue.\$meta().refresh();
+          } catch (e) {
+          }
+          if (!document.title.trim()) {
+            document.title = fullTitle;
+          }
+        }
+      };
+      setTimeout(ensureTitle, 200);
+      setTimeout(ensureTitle, 1e3);
+    }
     /** 处理视频详情数据（注册 stat、staff、合集、推荐相关 hook） */
     handleDetailData(res) {
       if (res && res.data) {
         if (res.data.View) {
+          this.syncDocumentTitle(res.data.View.title);
           const stat = res.data.View.stat || {};
           const response2 = \`{ "code": 0, "message": "0", "ttl": 1, "data": \${JSON.stringify(stat)} }\`;
           xhrHook.async("/x/web-interface/archive/stat?", void 0, async () => {
@@ -42514,7 +42630,9 @@ const MODULES = `
           return new ApiViewDetail();
         }
         setTimeout(() => {
+          var _a3;
           videoInfo.aidDatail(view.data.View);
+          this.syncDocumentTitle((_a3 = view.data.View) == null ? void 0 : _a3.title);
           msg.push("> 获取缓存数据成功！但这可能是个失效视频！");
           msg.type = "success";
           msg.delay = 4;
@@ -42684,24 +42802,25 @@ const MODULES = `
         }
         vue.\$store.state.aid = state.aid;
         apiViewDetail(state.aid).then((d) => {
-          var _a4, _b3, _c, _d;
+          var _a4, _b3, _c, _d, _e;
           vue.setVideoData(d.View);
           vue.pages = d.View.pages || [];
           vue.setP(targetP);
           (_a4 = document.querySelector("#recommend_report")) == null ? void 0 : _a4.__vue__.init(d.Related);
           document.querySelector("#v_tag").__vue__.\$data.tags = d.Tags;
           videoInfo.aidDatail(d.View);
-          if (((_b3 = user.userStatus) == null ? void 0 : _b3.staff) && d.View.staff) {
+          this.syncDocumentTitle((_b3 = d.View) == null ? void 0 : _b3.title);
+          if (((_c = user.userStatus) == null ? void 0 : _c.staff) && d.View.staff) {
             this.staff(d.View.staff);
           } else {
-            const newMid = (_c = d.Card.card) == null ? void 0 : _c.mid;
+            const newMid = (_d = d.Card.card) == null ? void 0 : _d.mid;
             if (newMid) {
               vue.mid = String(newMid);
             }
             vue.\$store.commit("setUpData", { ...d.Card.card, archiveCount: d.Card.archive_count });
             vue.getElecState();
             if (this._isStaffMode) {
-              this.restoreSingleUp((_d = d.Card) == null ? void 0 : _d.card);
+              this.restoreSingleUp((_e = d.Card) == null ? void 0 : _e.card);
             }
           }
         }).catch((e) => {
@@ -42928,6 +43047,8 @@ const MODULES = `
     detailPromise;
     /** 销毁标记 */
     destroy = false;
+    /** 标题同步代数，防止切视频或跳转番剧后旧定时器回写过期标题 */
+    titleSyncToken = 0;
     like;
     webpackJsonp = true;
     keepInitialState = true;
@@ -43319,7 +43440,7 @@ const MODULES = `
         }
         vue.\$store.state.aid = state.aid;
         apiViewDetail(state.aid).then((d) => {
-          var _a4, _b2, _c, _d, _e;
+          var _a4, _b2, _c, _d, _e, _f;
           vue.setVideoData(d.View);
           vue.pages = d.View.pages || [];
           vue.setP(targetP);
@@ -43329,17 +43450,18 @@ const MODULES = `
           } catch {
           }
           videoInfo.aidDatail(d.View);
-          if (((_c = user.userStatus) == null ? void 0 : _c.staff) && d.View.staff) {
+          this.syncDocumentTitle((_c = d.View) == null ? void 0 : _c.title);
+          if (((_d = user.userStatus) == null ? void 0 : _d.staff) && d.View.staff) {
             this.updateStaff(d.View.staff);
           } else {
-            const newMid = (_d = d.Card.card) == null ? void 0 : _d.mid;
+            const newMid = (_e = d.Card.card) == null ? void 0 : _e.mid;
             if (newMid) {
               vue.mid = String(newMid);
             }
             vue.\$store.commit("setUpData", { ...d.Card.card, archiveCount: d.Card.archive_count });
             vue.getElecState();
             if (this._isStaffMode) {
-              this._switchToSingleUp((_e = d.Card) == null ? void 0 : _e.card);
+              this._switchToSingleUp((_f = d.Card) == null ? void 0 : _f.card);
             }
             vue.\$nextTick(() => vue.\$forceUpdate());
           }
@@ -43517,10 +43639,40 @@ const MODULES = `
         }
       };
     }
+    /** 同步视频页标签标题，并在挂载后做一次兜底校正（兼容后台标签页与延迟注入时序） */
+    syncDocumentTitle(rawTitle) {
+      if (this.destroy) return;
+      const cleanTitle = typeof rawTitle === "string" ? rawTitle.trim() : "";
+      if (!cleanTitle) return;
+      const fullTitle = \`\${cleanTitle}_哔哩哔哩 (゜-゜)つロ 干杯~-bilibili\`;
+      const token = ++this.titleSyncToken;
+      document.title = fullTitle;
+      const ensureTitle = () => {
+        var _a3, _b2;
+        if (this.destroy || token !== this.titleSyncToken) return;
+        const cur = document.title.trim();
+        if (!cur || cur === "哔哩哔哩 (゜-゜)つロ 干杯~-bilibili" || cur.includes("视频去哪了呢")) {
+          document.title = fullTitle;
+        }
+        const vue = (_a3 = document.querySelector("#app")) == null ? void 0 : _a3.__vue__;
+        if (vue && ((_b2 = vue.videoData) == null ? void 0 : _b2.title) && typeof vue.\$meta === "function" && document.querySelectorAll("[data-vue-meta]").length === 0) {
+          try {
+            vue.\$meta().refresh();
+          } catch (e) {
+          }
+          if (!document.title.trim()) {
+            document.title = fullTitle;
+          }
+        }
+      };
+      setTimeout(ensureTitle, 200);
+      setTimeout(ensureTitle, 1e3);
+    }
     /** 处理视频详情数据（注册 stat、staff、推荐相关 hook，不触发 ugcSection） */
     handleDetailData(res) {
       if (res && res.data) {
         if (res.data.View) {
+          this.syncDocumentTitle(res.data.View.title);
           const stat = res.data.View.stat || {};
           const response2 = \`{ "code": 0, "message": "0", "ttl": 1, "data": \${JSON.stringify(stat)} }\`;
           xhrHook.async("/x/web-interface/archive/stat?", void 0, async () => {
@@ -43615,7 +43767,9 @@ const MODULES = `
           return new ApiViewDetail();
         }
         setTimeout(() => {
+          var _a3;
           videoInfo.aidDatail(view.data.View);
+          this.syncDocumentTitle((_a3 = view.data.View) == null ? void 0 : _a3.title);
           msg.push("> 获取缓存数据成功！但这可能是个失效视频！");
           msg.type = "success";
           msg.delay = 4;

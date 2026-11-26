@@ -53,3 +53,11 @@
 - **改动**：
   1. `src/page/header.ts`：新增 `getRenderedOldHeader()`（识别 `#bili-header-m, .bili-header-m` 并自动剔除重复节点）与 `isOldHeaderPresentInDom()`；更新 `observeBodyForHeader()` 缓存 `renderedHeaderEl`，在 `#bili-header-m` 在位时不再插回 `oldHeader`；将 `2500ms` 重试条件修正为 `!this.getRenderedOldHeader()`；`resetAndMount()` 重建干净 `oldHeader` 并清理残留 `.bili-header-m`。
   2. `tampermonkey/manifest.json`：升级至 `10.13.15`，完成 `npm run tampermonkey` 与 `npm run chrome` 双端零报错构建，并按 `merge.ff=only` 直线历史提交同步 `dev-update` 与 `master`。
+
+
+## [2026-11-26 23:40 +09:00] 修复打开视频页标签标题变成 URL（空标题）与占位标题残留问题 (v10.13.16)
+- **根因**：延迟注入时新版视频页 Vue 2 `#app.__vue__` 已提前挂载并安装 `vue-meta`。`Page.cleanupModernRuntime()` 调用新版 `vm.$destroy()` 触发了新版 `vue-meta` 的 `destroyed` 钩子（注册 50ms `setInterval` 检测 `t.$el.offsetParent === null`）；DOM 替换后该定时器触发新版残留 `vm.$meta().refresh()`，按已销毁的空组件树计算出 `{ title: "" }`，直接将 `document.title` 清空成 `""`（标签页回退显示 `bilibili.com/video/av...`）并删除全部 `[data-vue-meta]` 标签。此外旧版 `vue-meta` 依赖 `requestAnimationFrame` 在后台标签页不触发，且 `updateDom()` 会还原 CSR 占位标题 `"视频去哪了呢"`。
+- **改动**：
+  1. `src/page/page.ts`：新增 `disarmModernVueMeta()`，在 `cleanupModernRuntime()` 调用 `vm.$destroy()` 前递归解除新版 Vue 组件树（`$root`/`$children`）及原型链 / `window.Vue.prototype` 上的 `vue-meta`（置空 `_hasMetaInfo`/`_vueMeta` 并覆写 `$meta` 为空操作）；在 `updateDom()` 标题还原逻辑中过滤 `"视频去哪了呢"`。
+  2. `src/page/av.ts`、`src/page/list.ts`：新增带 `titleSyncToken` 与 `!this.destroy` 守卫的 `syncDocumentTitle()`，在 `handleDetailData()`、`getVideoInfo()` 及 `callAppointPart()` 中同步写入 `document.title` 并在挂载后做轻量兜底校正。
+  3. `tampermonkey/manifest.json`：版本号升级至 `10.13.16`，完成 `npx tsc --noEmit -p chrome/tsconfig.json`、`npm run tampermonkey`、`npm run chrome` 零报错构建，并按 `merge.ff=only` 直线历史提交推送至 `dev-update` 与 `master`。

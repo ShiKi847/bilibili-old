@@ -47,6 +47,9 @@ export class PageAV extends Page {
     /** 销毁标记，当前已不是av页，部分回调禁止生效 */
     protected destroy = false;
 
+    /** 标题同步代数，防止切视频或跳转番剧后旧定时器回写过期标题 */
+    protected titleSyncToken = 0;
+
     /** 合作UP主模式 */
     protected _isStaffMode = false;
 
@@ -235,10 +238,39 @@ export class PageAV extends Page {
         };
     }
 
+    /** 同步视频页标签标题，并在挂载后做一次兜底校正（兼容后台标签页与延迟注入时序） */
+    protected syncDocumentTitle(rawTitle?: string) {
+        if (this.destroy) return;
+        const cleanTitle = typeof rawTitle === 'string' ? rawTitle.trim() : '';
+        if (!cleanTitle) return;
+        const fullTitle = `${cleanTitle}_哔哩哔哩 (゜-゜)つロ 干杯~-bilibili`;
+        const token = ++this.titleSyncToken;
+        document.title = fullTitle;
+        const ensureTitle = () => {
+            if (this.destroy || token !== this.titleSyncToken) return;
+            const cur = document.title.trim();
+            if (!cur || cur === '哔哩哔哩 (゜-゜)つロ 干杯~-bilibili' || cur.includes('视频去哪了呢')) {
+                document.title = fullTitle;
+            }
+            const vue = document.querySelector<any>('#app')?.__vue__;
+            if (vue && vue.videoData?.title && typeof vue.$meta === 'function' && document.querySelectorAll('[data-vue-meta]').length === 0) {
+                try {
+                    vue.$meta().refresh();
+                } catch (e) { }
+                if (!document.title.trim()) {
+                    document.title = fullTitle;
+                }
+            }
+        };
+        setTimeout(ensureTitle, 200);
+        setTimeout(ensureTitle, 1000);
+    }
+
     /** 处理视频详情数据（注册 stat、staff、合集、推荐相关 hook） */
     protected handleDetailData(res: any) {
         if (res && res.data) {
             if (res.data.View) {
+                this.syncDocumentTitle(res.data.View.title);
                 const stat = res.data.View.stat || {};
                 const response = `{ "code": 0, "message": "0", "ttl": 1, "data": ${JSON.stringify(stat)} }`;
                 xhrHook.async('/x/web-interface/archive/stat?', undefined, async () => {
@@ -362,6 +394,7 @@ export class PageAV extends Page {
             }
             setTimeout(() => {
                 videoInfo.aidDatail(view.data.View); // 记录视频数据
+                this.syncDocumentTitle(view.data.View?.title);
                 msg.push('> 获取缓存数据成功！但这可能是个失效视频！');
                 msg.type = 'success';
                 msg.delay = 4;
@@ -548,6 +581,7 @@ export class PageAV extends Page {
                     document.querySelector<any>('#v_tag').__vue__.$data.tags = d.Tags;
                     // 记录视频数据
                     videoInfo.aidDatail(d.View);
+                    this.syncDocumentTitle(d.View?.title);
                     // 合作UP主切换
                     if (user.userStatus?.staff && d.View.staff) {
                         this.staff(d.View.staff as unknown as IStaf[]);
