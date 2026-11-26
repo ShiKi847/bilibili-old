@@ -33,6 +33,7 @@ import { Page } from "./page";
 const modernVideoScriptPatterns = [
     /\/bfs\/static\/jinkela\/video\//,
     /\/bfs\/static\/player\/main\//,
+    /\/bfs\/seed\/jinkela\/short\/player\//,
     /\/bfs\/seed\/jinkela\/short\/b-mirror\//,
 ];
 

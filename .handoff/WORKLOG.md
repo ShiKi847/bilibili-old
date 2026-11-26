@@ -61,3 +61,12 @@
   1. `src/page/page.ts`：新增 `disarmModernVueMeta()`，在 `cleanupModernRuntime()` 调用 `vm.$destroy()` 前递归解除新版 Vue 组件树（`$root`/`$children`）及原型链 / `window.Vue.prototype` 上的 `vue-meta`（置空 `_hasMetaInfo`/`_vueMeta` 并覆写 `$meta` 为空操作）；在 `updateDom()` 标题还原逻辑中过滤 `"视频去哪了呢"`。
   2. `src/page/av.ts`、`src/page/list.ts`：新增带 `titleSyncToken` 与 `!this.destroy` 守卫的 `syncDocumentTitle()`，在 `handleDetailData()`、`getVideoInfo()` 及 `callAppointPart()` 中同步写入 `document.title` 并在挂载后做轻量兜底校正。
   3. `tampermonkey/manifest.json`：版本号升级至 `10.13.16`，完成 `npx tsc --noEmit -p chrome/tsconfig.json`、`npm run tampermonkey`、`npm run chrome` 零报错构建，并按 `merge.ff=only` 直线历史提交推送至 `dev-update` 与 `master`。
+
+
+## [2026-11-27 00:10 +09:00] 修复打开视频页偶发退化为“旧版顶栏 + 无样式新版视频 DOM / 无播放器”竞态问题 (v10.13.17)
+- **根因**：① 新版视频页主包 `/bfs/static/jinkela/video/video.<hash>.js` 为独立单包（不使用 `window.webpackJsonp`），原 `webpackBlock` 对其无效；② 新版内联脚本注册了 `2500ms setTimeout` 与 `Player_Initialized` 回调调用 `window.loadScript` 延迟注入 `video.<hash>.js`，而 `src/core/player.ts` 中对 `window.loadScript` 的拦截写在 `await oldPlayer.disconnect()` 之后，彼时 `new PageAV()` 已同步将 `window.__INITIAL_STATE__` 锁死为 `undefined`，导致 `blockedUrl` 为空、拦截彻底失效；③ `node.ts` 未对动态注入的新版视频脚本设防，且后台标签页/延迟注入时已启动下载的 `<script>` 即使被 `neutralizeOriginalScripts()` 移除仍会在下载完成后执行，其入口 `bj.$mount("#app")` / `bj.$mount("#video-page-app")` 会直接覆盖旧版 `av.html` 的 `#app`，因旧版 `<head>` 无新版 CSS 且新版播放器已被阻断，形成截图中的“旧顶栏 + 无样式新版 DOM”破版画面。
+- **改动**：
+  1. `src/utils/hook/node.ts`、`src/index.ts`：新增可逆动态脚本门禁 `deferScripts` / `blockScripts` / `releaseScripts`（覆盖 `appendChild`/`insertBefore`/`append`/`prepend`），配置未就绪前暂缓新版 `video/` 与 `playlist/` 脚本，启用旧版后永久拦截丢弃，未启用则原样重放。
+  2. `src/core/player.ts`：抽离 `blockModernLoadScript()`（结合 `insertScripts` 与正则匹配），提前至 `EmbedPlayer()` 中 `await oldPlayer.disconnect()` 之前同步执行，并在 `disconnect` 完成后仅清理仍在当前文档中的原新版播放器容器。
+  3. `src/page/page.ts`、`src/utils/hook/webpack.ts`、`src/page/av.ts`、`src/page/list.ts`：`neutralizeOriginalScripts()` 剥离 `src` 前打标 `__BLOD_NEUTRALIZED__` / `__BLOD_ORIGINAL_SRC__`；`cleanupModernRuntime()` 扩展 `#playlist-video-app` 并解除实例与原型链 `$mount`；新增 `guardModernVue()` 精准拦截延迟到达的新版 `video.js` 写 `window.Vue = r.default`（废除 `$mount`/`$meta` 并抛错中止，不影响第三方扩展）；`Webpack` 适配中和标记、栈回溯并忽略现代 webpack 4 数组残留；补齐 `list.ts` 对 `/bfs/static/jinkela/playlist/` 与 `/bfs/seed/jinkela/short/player/` 的模式匹配。
+  4. `tampermonkey/manifest.json` 升级至 `10.13.17`，通过 `npx tsc --noEmit -p chrome/tsconfig.json`、`npm run tampermonkey`、`npm run chrome` 零报错构建及 6 项竞态场景自动化验证，并按 `merge.ff=only` 直线历史提交推送至 `dev-update` 与 `master`。

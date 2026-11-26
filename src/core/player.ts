@@ -73,23 +73,9 @@ class Player {
                 try {
                     const manifest = (<any>window).player?.getManifest();
                     debug('播放器实例已存在，可能脚本注入过慢！', manifest);
-                    // 尝试阻止新版播放器的二次加载，避免页面崩坏
-                    try {
-                        const win = (<any>window);
-                        const blockedUrl = win.__INITIAL_STATE__?.insertScripts?.[0];
-                        if (blockedUrl && typeof win.loadScript === 'function') {
-                            const origLoadScript = win.loadScript;
-                            win.loadScript = function(url: string, ...args: any[]) {
-                                if (url === blockedUrl) {
-                                    debug('成功阻止播放器二次加载！');
-                                    return;
-                                }
-                                return origLoadScript.call(this, url, ...args);
-                            };
-                            debug('准备阻止播放器二次加载……');
-                        }
-                    } catch (e) {
-                        debug('阻止失败……页面即将崩坏！请刷新缓解', e);
+                    // 若已启用旧版播放器，立即阻止新版内联脚本二次加载新版 video.js
+                    if (that.isEmbedPlayer) {
+                        that.blockModernLoadScript();
                     }
                     if (manifest) {
                         // bvid 可能在注入过慢时未就绪，从 URL 兜底补全
@@ -160,11 +146,44 @@ class Player {
     // private loading = true;
     /** 旧版播放器已启用 */
     private isEmbedPlayer = false;
+    /** 拦截新版页面内联脚本的 window.loadScript（防止 2500ms 定时器或 Player_Initialized 晚于 updateDom 注入新版 video.js） */
+    protected blockModernLoadScript() {
+        try {
+            const win = (<any>window);
+            const blockedSet = new Set<string>();
+            const initScripts = win.__INITIAL_STATE__?.insertScripts;
+            if (Array.isArray(initScripts)) {
+                initScripts.forEach((u: any) => typeof u === 'string' && u && blockedSet.add(u));
+            }
+            const isBlockedUrl = (url: any) => {
+                if (typeof url !== 'string' || !url) return false;
+                return blockedSet.has(url)
+                    || /\/bfs\/static\/jinkela\/(video|playlist)\//.test(url);
+            };
+            const wrap = (fn: Function) => {
+                if ((fn as any).__BLOD_LOADSCRIPT_GUARD__) return fn;
+                const guarded = function (this: any, url: string, ...args: any[]) {
+                    if (isBlockedUrl(url)) {
+                        debug('成功阻止新版页面脚本延迟注入！', url);
+                        return;
+                    }
+                    return fn.call(this, url, ...args);
+                };
+                (guarded as any).__BLOD_LOADSCRIPT_GUARD__ = true;
+                return guarded;
+            };
+            if (typeof win.loadScript === 'function') {
+                win.loadScript = wrap(win.loadScript);
+            }
+        } catch { }
+    }
     /** 旧版播放器正常引导 */
     protected async EmbedPlayer(loadPlayer: Function, isEmbedPlayer = true) {
         this.nanoPermit = () => { } // 禁止放行新版播放器
         // this.loading = false; // 脚本初始化完成
         this.isEmbedPlayer = isEmbedPlayer; // 旧版播放器正常引导
+        // 必须在 await oldPlayer.disconnect() 及 PageAV 锁死 __INITIAL_STATE__ 前同步拦截 window.loadScript
+        this.blockModernLoadScript();
         // 1.x/2.x播放器
         methodHook(window, 'EmbedPlayer', () => loadPlayer(), d => this.modifyArgument(d));
         if ((<any>window).player?.disconnect) {
@@ -180,31 +199,15 @@ class Player {
                 // await 等待 disconnect 的 Promise 完成，避免新版播放器还未销毁就开始挂载旧版
                 await oldPlayer.disconnect();
                 this.nanoPlayer || (this.nanoPlayer = oldPlayer);
-                // disconnect 完成后仅清空仍在文档中的新版容器，避免异步误删 updateDom 替换进来的旧版 #bofqi
-                const container = (oldContainer && document.contains(oldContainer))
-                    ? oldContainer
-                    : document.getElementById('bilibili-player');
-                if (container) {
+                // disconnect 完成后仅清空仍在当前文档中的原新版容器，避免异步误删 updateDom 替换进来的新文档节点
+                if (oldContainer && document.contains(oldContainer)) {
                     debug('清空播放器容器，准备挂载旧版播放器');
-                    container.innerHTML = '';
+                    oldContainer.innerHTML = '';
                 }
             } catch { }
         }
-        // 兜底处理
-        try {
-            const win = (<any>window);
-            const blockedUrl = win.__INITIAL_STATE__?.insertScripts?.[0];
-            if (blockedUrl && typeof win.loadScript === 'function') {
-                const origLoadScript = win.loadScript;
-                win.loadScript = (url: string, ...args: any[]) => {
-                    if (url === blockedUrl) {
-                        debug('成功阻止播放器二次加载！', url);
-                        return;
-                    }
-                    return origLoadScript(url, ...args);
-                };
-            }
-        } catch { }
+        // await 结束后再次兜底（兼容 disconnect 期间才定义的 loadScript）
+        this.blockModernLoadScript();
         this.switchVideo();
         this.simpleChinese();
     }

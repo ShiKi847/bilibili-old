@@ -33,7 +33,9 @@ import { Page } from "./page";
 
 const modernListScriptPatterns = [
     /\/bfs\/static\/jinkela\/video\//,
+    /\/bfs\/static\/jinkela\/playlist\//,
     /\/bfs\/static\/player\/main\//,
+    /\/bfs\/seed\/jinkela\/short\/player\//,
     /\/bfs\/seed\/jinkela\/short\/b-mirror\//,
 ];
 

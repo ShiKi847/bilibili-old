@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili 旧播放页
 // @namespace    MotooriKashin
-// @version      10.13.16-c3dd748427ccbbefce8d3423714030e5ad97afd7
+// @version      10.13.17-c3dd748427ccbbefce8d3423714030e5ad97afd7
 // @description  恢复Bilibili旧版页面，为了那些念旧的人。
 // @author       MotooriKashin, wly5556, FMPeach, ShiKi847
 // @homepage     https://github.com/ShiKi847/bilibili-old
@@ -16964,7 +16964,100 @@ const MODULES = `
   var appendChild = Element.prototype.appendChild;
   var insertBefore = Element.prototype.insertBefore;
   var jsonp = [];
+  var scriptGateMode = "off";
+  var scriptGatePatterns = [];
+  var deferredScripts = [];
+  function addGatePatterns(patterns) {
+    patterns.forEach((p) => {
+      if (!scriptGatePatterns.some((existing) => existing.source === p.source && existing.flags === p.flags)) {
+        scriptGatePatterns.push(p);
+      }
+    });
+  }
+  function deferScripts(patterns) {
+    if (scriptGateMode !== "block") {
+      scriptGateMode = "defer";
+    }
+    addGatePatterns(patterns);
+  }
+  function blockScripts(patterns) {
+    scriptGateMode = "block";
+    addGatePatterns(patterns);
+    deferredScripts.length = 0;
+  }
+  function releaseScripts() {
+    if (scriptGateMode !== "defer") return;
+    scriptGateMode = "off";
+    scriptGatePatterns.length = 0;
+    const pending = deferredScripts.splice(0);
+    const target = document.body || document.head || document.documentElement;
+    if (!target) return;
+    pending.forEach((record) => {
+      try {
+        const script = document.createElement("script");
+        if (record.type && record.type !== "javascript/blocked") {
+          script.type = record.type;
+        }
+        script.async = record.async;
+        script.defer = record.defer;
+        script.noModule = record.noModule;
+        if (record.crossOrigin !== null) {
+          script.crossOrigin = record.crossOrigin;
+        }
+        if (record.script.onload) {
+          script.onload = record.script.onload;
+        }
+        if (record.script.onerror) {
+          script.onerror = record.script.onerror;
+        }
+        script.src = record.src;
+        try {
+          record.script.remove();
+        } catch {
+        }
+        appendChild.call(target, script);
+      } catch (e) {
+        debug.error("releaseScripts", record.src, e);
+      }
+    });
+  }
+  function checkScriptGate(node) {
+    var _a3, _b2;
+    if (scriptGateMode === "off" || !scriptGatePatterns.length) return false;
+    if (!node || node.nodeName !== "SCRIPT" && node.nodeName !== "script") return false;
+    const src = node.src || ((_a3 = node.getAttribute) == null ? void 0 : _a3.call(node, "src")) || "";
+    if (!src || !scriptGatePatterns.some((p) => p.test(src))) return false;
+    try {
+      node.__BLOD_NEUTRALIZED__ = true;
+      node.__BLOD_ORIGINAL_SRC__ = src;
+      if (scriptGateMode === "defer") {
+        deferredScripts.push({
+          src,
+          script: node,
+          type: node.type || "",
+          async: Boolean(node.async),
+          defer: Boolean(node.defer),
+          crossOrigin: (_b2 = node.crossOrigin) != null ? _b2 : null,
+          noModule: Boolean(node.noModule)
+        });
+      }
+      node.type = "javascript/blocked";
+      node.removeAttribute("src");
+      if (scriptGateMode === "block") {
+        setTimeout(() => {
+          try {
+            node.remove();
+          } catch {
+          }
+        }, 0);
+      }
+    } catch (e) {
+      debug.error("checkScriptGate", src, e);
+    }
+    return true;
+  }
   function checkJsonp(node) {
+    if (checkScriptGate(node)) return;
     if (node && (node.nodeName === "SCRIPT" || node.nodeName === "script") && node.src) {
       jsonp.forEach((d) => {
         d && d[0].every((k) => node.src.includes(k)) && d[1].call(node);
@@ -16984,6 +17077,13 @@ const MODULES = `
     Element.prototype.append = function(...nodes) {
       nodes.forEach((n) => checkJsonp(n));
       return append.apply(this, nodes);
+    };
+  }
+  var prepend = Element.prototype.prepend;
+  if (prepend) {
+    Element.prototype.prepend = function(...nodes) {
+      nodes.forEach((n) => checkJsonp(n));
+      return prepend.apply(this, nodes);
     };
   }
   function jsonpHook(url, redirect, modifyResponse, once = true) {
@@ -27865,18 +27965,33 @@ const MODULES = `
   var Webpack = class _Webpack {
     static load = false;
     static instance = null;
-    backup = window.webpackJsonp;
+    backup = typeof window.webpackJsonp === "function" ? window.webpackJsonp : void 0;
     blockedBackup;
     wrapper = null;
+    isBlockedScript() {
+      if (!blockedPatterns.length) return false;
+      const currentScript = document.currentScript;
+      if (currentScript == null ? void 0 : currentScript.__BLOD_NEUTRALIZED__) return true;
+      const src = (currentScript == null ? void 0 : currentScript.__BLOD_ORIGINAL_SRC__) || (currentScript instanceof HTMLScriptElement ? currentScript.src : "") || "";
+      if (src) {
+        return blockedPatterns.some((p) => p.test(src));
+      }
+      try {
+        const stack = new Error().stack || "";
+        if (stack && blockedPatterns.some((p) => p.test(stack))) {
+          return true;
+        }
+      } catch {
+      }
+      return false;
+    }
     constructor() {
       _Webpack.load = true;
       _Webpack.instance = this;
       Reflect.defineProperty(window, "webpackJsonp", {
         configurable: true,
         set: (v) => {
-          const currentScript = document.currentScript;
-          const src = currentScript instanceof HTMLScriptElement ? currentScript.src : "";
-          if (src && blockedPatterns.some((p) => p.test(src))) {
+          if (this.isBlockedScript()) {
             this.blockedBackup = v;
             return true;
           }
@@ -27884,9 +27999,7 @@ const MODULES = `
           return true;
         },
         get: () => {
-          const currentScript = document.currentScript;
-          const src = currentScript instanceof HTMLScriptElement ? currentScript.src : "";
-          if (src && blockedPatterns.some((p) => p.test(src))) {
+          if (this.isBlockedScript()) {
             return () => {
             };
           }
@@ -27927,7 +28040,7 @@ const MODULES = `
   function webpackBlock(patterns) {
     Webpack.load || new Webpack();
     patterns.forEach((p) => {
-      if (!blockedPatterns.includes(p)) {
+      if (!blockedPatterns.some((existing) => existing.source === p.source && existing.flags === p.flags)) {
         blockedPatterns.push(p);
       }
     });
@@ -28094,8 +28207,14 @@ const MODULES = `
       const title = document.title;
       const keepNextHeadMarker = this.keepNextHeadMarker || !!((_a3 = document.head) == null ? void 0 : _a3.querySelector('meta[name="next-head-count"]'));
       const neutralizeScriptPatterns = this.neutralizeScriptPatterns;
+      if (neutralizeScriptPatterns == null ? void 0 : neutralizeScriptPatterns.length) {
+        blockScripts(neutralizeScriptPatterns);
+      }
       this.neutralizeOriginalScripts();
       this.cleanupModernRuntime();
+      if (neutralizeScriptPatterns == null ? void 0 : neutralizeScriptPatterns.length) {
+        this.guardModernVue(neutralizeScriptPatterns);
+      }
       try {
         if (!this.keepInitialState) {
           Reflect.deleteProperty(window, "__INITIAL_STATE__");
@@ -28180,11 +28299,83 @@ const MODULES = `
         }
       }
     }
+    /** 解除新版 Vue 构造函数的 \$mount 与 \$meta，避免其在旧版 DOM 接管后再次挂载或清空标题 */
+    disarmVueConstructor(ctor) {
+      const proto = ctor == null ? void 0 : ctor.prototype;
+      if (!proto) return;
+      const noopMeta = () => ({
+        refresh: () => ({}),
+        inject: () => ({}),
+        pause: () => {
+        },
+        resume: () => {
+        }
+      });
+      try {
+        Object.defineProperty(proto, "\$mount", {
+          configurable: true,
+          writable: true,
+          value: function() {
+            return this;
+          }
+        });
+      } catch (e) {
+        try {
+          proto.\$mount = function() {
+            return this;
+          };
+        } catch {
+        }
+      }
+      try {
+        if ("\$meta" in proto) {
+          Object.defineProperty(proto, "\$meta", {
+            configurable: true,
+            writable: true,
+            value: noopMeta
+          });
+        }
+      } catch (e) {
+      }
+    }
+    /** 解除新版 Vue 实例及原型链上的 \$mount，防止未暴露 window.Vue 的新版包在 asyncData 结束后挂载覆写旧版 #app */
+    disarmModernVueMount(root) {
+      if (!root || typeof root !== "object") return;
+      const noopMount = function() {
+        return this;
+      };
+      try {
+        Object.defineProperty(root, "\$mount", {
+          configurable: true,
+          writable: true,
+          value: noopMount
+        });
+      } catch (e) {
+      }
+      try {
+        let proto = Object.getPrototypeOf(root);
+        let depth = 0;
+        while (proto && proto !== Object.prototype && depth++ < 6) {
+          if ("\$mount" in proto) {
+            Object.defineProperty(proto, "\$mount", {
+              configurable: true,
+              writable: true,
+              value: noopMount
+            });
+          }
+          proto = Object.getPrototypeOf(proto);
+        }
+        if (root.constructor) {
+          this.disarmVueConstructor(root.constructor);
+        }
+      } catch (e) {
+      }
+    }
     /** 清理已提前执行的新版页面全局运行时残留（如新版 Vue、VueRouter、vue-meta、UserStatus），防止旧版 vendor.js 冲突或销毁回马枪清空标题 */
     cleanupModernRuntime() {
       const win = window;
       try {
-        ["#app", "#video-page-app"].forEach((selector) => {
+        ["#app", "#video-page-app", "#playlist-video-app"].forEach((selector) => {
           var _a3;
           const el = document.querySelector(selector);
           const vm = el == null ? void 0 : el.__vue__;
@@ -28200,6 +28391,8 @@ const MODULES = `
             }
             this.disarmModernVueMeta(vm.\$root);
             this.disarmModernVueMeta(vm);
+            this.disarmModernVueMount(vm.\$root);
+            this.disarmModernVueMount(vm);
             try {
               (_a3 = vm.\$destroy) == null ? void 0 : _a3.call(vm);
             } catch (e) {
@@ -28215,25 +28408,7 @@ const MODULES = `
       try {
         if (win.Vue) {
           try {
-            if (win.Vue.prototype) {
-              win.Vue.prototype.\$mount = function() {
-                return this;
-              };
-              if ("\$meta" in win.Vue.prototype) {
-                Object.defineProperty(win.Vue.prototype, "\$meta", {
-                  configurable: true,
-                  writable: true,
-                  value: () => ({
-                    refresh: () => ({}),
-                    inject: () => ({}),
-                    pause: () => {
-                    },
-                    resume: () => {
-                    }
-                  })
-                });
-              }
-            }
+            this.disarmVueConstructor(win.Vue);
           } catch (e) {
           }
           Reflect.deleteProperty(window, "Vue");
@@ -28248,14 +28423,51 @@ const MODULES = `
       } catch (e) {
       }
     }
+    /** 守卫 window.Vue：在已发出的新版 video.js 晚于 updateDom 完成下载并执行 \`window.Vue = r.default\` 时，立即废除其 \$mount/\$meta 并中止入口执行 */
+    guardModernVue(patterns) {
+      const win = window;
+      let value = win.Vue;
+      const isBlockedCaller = () => {
+        const cs = document.currentScript;
+        if (cs == null ? void 0 : cs.__BLOD_NEUTRALIZED__) return true;
+        const src = (cs == null ? void 0 : cs.__BLOD_ORIGINAL_SRC__) || (cs instanceof HTMLScriptElement ? cs.src : "") || "";
+        if (src) {
+          return patterns.some((p) => p.test(src));
+        }
+        try {
+          const stack = new Error().stack || "";
+          if (stack && patterns.some((p) => p.test(stack))) {
+            return true;
+          }
+        } catch {
+        }
+        return false;
+      };
+      try {
+        Object.defineProperty(window, "Vue", {
+          configurable: true,
+          get: () => value,
+          set: (next) => {
+            if (isBlockedCaller()) {
+              this.disarmVueConstructor(next);
+              throw new Error("[Bilibili-Old] Blocked late modern Vue runtime");
+            }
+            value = next;
+          }
+        });
+      } catch (e) {
+      }
+    }
     /** 阻止原新版页面脚本与旧版模板脚本抢同一个 webpackJsonp/DOM 运行时 */
     neutralizeOriginalScripts() {
       const patterns = this.neutralizeScriptPatterns;
       if (!(patterns == null ? void 0 : patterns.length)) return;
       Array.from(document.scripts).forEach((script) => {
         if (script === document.currentScript) return;
-        const src = script.src || script.getAttribute("src") || "";
+        const src = script.__BLOD_ORIGINAL_SRC__ || script.src || script.getAttribute("src") || "";
         if (src && patterns.some((pattern) => pattern.test(src))) {
+          script.__BLOD_NEUTRALIZED__ = true;
+          script.__BLOD_ORIGINAL_SRC__ = src;
           script.type = "javascript/blocked";
           script.removeAttribute("src");
           script.textContent = "";
@@ -28268,8 +28480,19 @@ const MODULES = `
       let value = win.webpackJsonp;
       const shouldBlock = () => {
         const currentScript = document.currentScript;
-        const src = currentScript instanceof HTMLScriptElement ? currentScript.src : "";
-        return !!src && patterns.some((pattern) => pattern.test(src));
+        if (currentScript == null ? void 0 : currentScript.__BLOD_NEUTRALIZED__) return true;
+        const src = (currentScript == null ? void 0 : currentScript.__BLOD_ORIGINAL_SRC__) || (currentScript instanceof HTMLScriptElement ? currentScript.src : "") || "";
+        if (src) {
+          return patterns.some((pattern) => pattern.test(src));
+        }
+        try {
+          const stack = new Error().stack || "";
+          if (stack && patterns.some((pattern) => pattern.test(stack))) {
+            return true;
+          }
+        } catch {
+        }
+        return false;
       };
       const wrapPush = () => {
         const target = value;
@@ -32976,7 +33199,7 @@ const MODULES = `
     playLoaded = false;
     constructor() {
       propertyHook.modify(window, "nano", (v) => {
-        var _a3, _b2, _c;
+        var _a3;
         debug("捕获新版播放器！");
         const createPlayer = v.createPlayer;
         const that = this;
@@ -33002,22 +33225,8 @@ const MODULES = `
           try {
             const manifest = (_a3 = window.player) == null ? void 0 : _a3.getManifest();
             debug("播放器实例已存在，可能脚本注入过慢！", manifest);
-            try {
-              const win = window;
-              const blockedUrl = (_c = (_b2 = win.__INITIAL_STATE__) == null ? void 0 : _b2.insertScripts) == null ? void 0 : _c[0];
-              if (blockedUrl && typeof win.loadScript === "function") {
-                const origLoadScript = win.loadScript;
-                win.loadScript = function(url, ...args) {
-                  if (url === blockedUrl) {
-                    debug("成功阻止播放器二次加载！");
-                    return;
-                  }
-                  return origLoadScript.call(this, url, ...args);
-                };
-                debug("准备阻止播放器二次加载……");
-              }
-            } catch (e) {
-              debug("阻止失败……页面即将崩坏！请刷新缓解", e);
+            if (that.isEmbedPlayer) {
+              that.blockModernLoadScript();
             }
             if (manifest) {
               if (!manifest.bvid || manifest.bvid === "undefined") {
@@ -33084,12 +33293,45 @@ const MODULES = `
     // private loading = true;
     /** 旧版播放器已启用 */
     isEmbedPlayer = false;
+    /** 拦截新版页面内联脚本的 window.loadScript（防止 2500ms 定时器或 Player_Initialized 晚于 updateDom 注入新版 video.js） */
+    blockModernLoadScript() {
+      var _a3;
+      try {
+        const win = window;
+        const blockedSet = /* @__PURE__ */ new Set();
+        const initScripts = (_a3 = win.__INITIAL_STATE__) == null ? void 0 : _a3.insertScripts;
+        if (Array.isArray(initScripts)) {
+          initScripts.forEach((u) => typeof u === "string" && u && blockedSet.add(u));
+        }
+        const isBlockedUrl = (url) => {
+          if (typeof url !== "string" || !url) return false;
+          return blockedSet.has(url) || /\\/bfs\\/static\\/jinkela\\/(video|playlist)\\//.test(url);
+        };
+        const wrap = (fn) => {
+          if (fn.__BLOD_LOADSCRIPT_GUARD__) return fn;
+          const guarded = function(url, ...args) {
+            if (isBlockedUrl(url)) {
+              debug("成功阻止新版页面脚本延迟注入！", url);
+              return;
+            }
+            return fn.call(this, url, ...args);
+          };
+          guarded.__BLOD_LOADSCRIPT_GUARD__ = true;
+          return guarded;
+        };
+        if (typeof win.loadScript === "function") {
+          win.loadScript = wrap(win.loadScript);
+        }
+      } catch {
+      }
+    }
     /** 旧版播放器正常引导 */
     async EmbedPlayer(loadPlayer, isEmbedPlayer = true) {
-      var _a3, _b2, _c;
+      var _a3;
       this.nanoPermit = () => {
       };
       this.isEmbedPlayer = isEmbedPlayer;
+      this.blockModernLoadScript();
       methodHook(window, "EmbedPlayer", () => loadPlayer(), (d) => this.modifyArgument(d));
       if ((_a3 = window.player) == null ? void 0 : _a3.disconnect) {
         try {
@@ -33104,29 +33346,14 @@ const MODULES = `
           }
           await oldPlayer.disconnect();
           this.nanoPlayer || (this.nanoPlayer = oldPlayer);
-          const container = oldContainer && document.contains(oldContainer) ? oldContainer : document.getElementById("bilibili-player");
-          if (container) {
+          if (oldContainer && document.contains(oldContainer)) {
             debug("清空播放器容器，准备挂载旧版播放器");
-            container.innerHTML = "";
+            oldContainer.innerHTML = "";
           }
         } catch {
         }
       }
-      try {
-        const win = window;
-        const blockedUrl = (_c = (_b2 = win.__INITIAL_STATE__) == null ? void 0 : _b2.insertScripts) == null ? void 0 : _c[0];
-        if (blockedUrl && typeof win.loadScript === "function") {
-          const origLoadScript = win.loadScript;
-          win.loadScript = (url, ...args) => {
-            if (url === blockedUrl) {
-              debug("成功阻止播放器二次加载！", url);
-              return;
-            }
-            return origLoadScript(url, ...args);
-          };
-        }
-      } catch {
-      }
+      this.blockModernLoadScript();
       this.switchVideo();
       this.simpleChinese();
     }
@@ -42303,6 +42530,7 @@ const MODULES = `
   var modernVideoScriptPatterns = [
     /\\/bfs\\/static\\/jinkela\\/video\\//,
     /\\/bfs\\/static\\/player\\/main\\//,
+    /\\/bfs\\/seed\\/jinkela\\/short\\/player\\//,
     /\\/bfs\\/seed\\/jinkela\\/short\\/b-mirror\\//
   ];
   var PageAV = class extends Page {
@@ -43037,7 +43265,9 @@ const MODULES = `
   // src/page/list.ts
   var modernListScriptPatterns = [
     /\\/bfs\\/static\\/jinkela\\/video\\//,
+    /\\/bfs\\/static\\/jinkela\\/playlist\\//,
     /\\/bfs\\/static\\/player\\/main\\//,
+    /\\/bfs\\/seed\\/jinkela\\/short\\/player\\//,
     /\\/bfs\\/seed\\/jinkela\\/short\\/b-mirror\\//
   ];
   var PageList = class extends Page {
@@ -46536,8 +46766,12 @@ const MODULES = `
 
   // src/index.ts
   document.domain = "bilibili.com";
-  if (/(\\/s)?\\/video\\/[AaBb][Vv]/.test(location.href) || /\\/list\\/(ml)?\\d/.test(location.href) && !/watchlater/.test(location.href)) {
-    webpackBlock([/\\/bfs\\/static\\/jinkela\\/video\\//]);
+  var isInitialVideoPage = /(\\/s)?\\/video\\/[AaBb][Vv]/.test(location.href);
+  var isInitialListPage = /\\/list\\/(ml)?\\d/.test(location.href) && !/watchlater/.test(location.href);
+  if (isInitialVideoPage || isInitialListPage) {
+    const earlyModernPatterns = isInitialListPage ? [/\\/bfs\\/static\\/jinkela\\/video\\//, /\\/bfs\\/static\\/jinkela\\/playlist\\//] : [/\\/bfs\\/static\\/jinkela\\/video\\//];
+    webpackBlock(earlyModernPatterns);
+    deferScripts(earlyModernPatterns);
   }
   var initialVideoState = window.__INITIAL_STATE__;
   var currentInitialState = initialVideoState;
@@ -46633,6 +46867,7 @@ const MODULES = `
         new PageAV();
       } else if (!listHandled) {
         webpackUnblock();
+        releaseScripts();
       }
       if (status.player && (/\\/festival\\//.test(location.href) || (/player\\./.test(location.href) || /webplayer\\/embed/.test(location.href) && !location.href.includes("ancient")))) {
         player.loadConnectPlayer();

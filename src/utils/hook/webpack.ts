@@ -5,19 +5,35 @@ let length: number;
 class Webpack {
     static load = false;
     static instance: Webpack | null = null;
-    protected backup = (<any>window).webpackJsonp;
+    protected backup = typeof (<any>window).webpackJsonp === 'function' ? (<any>window).webpackJsonp : undefined;
     protected blockedBackup: any;
     protected wrapper: Function | null = null;
+    protected isBlockedScript(): boolean {
+        if (!blockedPatterns.length) return false;
+        const currentScript = document.currentScript as any;
+        if (currentScript?.__BLOD_NEUTRALIZED__) return true;
+        const src = currentScript?.__BLOD_ORIGINAL_SRC__
+            || (currentScript instanceof HTMLScriptElement ? currentScript.src : '')
+            || '';
+        if (src) {
+            return blockedPatterns.some(p => p.test(src));
+        }
+        try {
+            const stack = new Error().stack || '';
+            if (stack && blockedPatterns.some(p => p.test(stack))) {
+                return true;
+            }
+        } catch { }
+        return false;
+    }
     constructor() {
         Webpack.load = true;
         Webpack.instance = this;
         Reflect.defineProperty(window, "webpackJsonp", {
             configurable: true,
             set: v => {
-                // 过滤掉外部被拦截的新版脚本（如新版 video.js）注册的 webpackJsonp runtime
-                const currentScript = document.currentScript;
-                const src = currentScript instanceof HTMLScriptElement ? currentScript.src : '';
-                if (src && blockedPatterns.some(p => p.test(src))) {
+                // 过滤掉外部被拦截的新版脚本（如新版 video.js / playlist.js）注册的 webpackJsonp runtime
+                if (this.isBlockedScript()) {
                     this.blockedBackup = v;
                     return true;
                 }
@@ -26,9 +42,7 @@ class Webpack {
                 return true
             },
             get: () => {
-                const currentScript = document.currentScript;
-                const src = currentScript instanceof HTMLScriptElement ? currentScript.src : '';
-                if (src && blockedPatterns.some(p => p.test(src))) {
+                if (this.isBlockedScript()) {
                     return () => { };
                 }
                 if (!this.backup) return this.backup;
@@ -76,7 +90,7 @@ export function webpackHook(len: number, pos: number, rpc: (code: string) => typ
 export function webpackBlock(patterns: readonly RegExp[]) {
     Webpack.load || new Webpack();
     patterns.forEach(p => {
-        if (!blockedPatterns.includes(p)) {
+        if (!blockedPatterns.some(existing => existing.source === p.source && existing.flags === p.flags)) {
             blockedPatterns.push(p);
         }
     });

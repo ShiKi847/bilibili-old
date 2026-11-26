@@ -36,13 +36,20 @@ import { PageTv } from './page/channel/tv';
 import { PageDocumentary } from './page/channel/documentary';
 import { loginExit } from './page/logout';
 import { PageOnline } from './page/online';
+import { deferScripts, releaseScripts } from './utils/hook/node';
 import { webpackBlock, webpackUnblock } from './utils/hook/webpack';
 
 document.domain = 'bilibili.com';
 
-// 提前拦截新版视频页的 webpackJsonp（/bfs/static/jinkela/video/），防止 GM.getValue 异步等待期间新版 CSR video.js 提前挂载覆盖旧版 DOM
-if (/(\/s)?\/video\/[AaBb][Vv]/.test(location.href) || (/\/list\/(ml)?\d/.test(location.href) && !/watchlater/.test(location.href))) {
-    webpackBlock([/\/bfs\/static\/jinkela\/video\//]);
+// 提前暂缓新版视频页/播单页脚本与 webpackJsonp，防止 GM.getValue 异步等待期间新版 video.js / playlist.js 抢先加载并在 updateDom 后覆写旧版 DOM
+const isInitialVideoPage = /(\/s)?\/video\/[AaBb][Vv]/.test(location.href);
+const isInitialListPage = /\/list\/(ml)?\d/.test(location.href) && !/watchlater/.test(location.href);
+if (isInitialVideoPage || isInitialListPage) {
+    const earlyModernPatterns = isInitialListPage
+        ? [/\/bfs\/static\/jinkela\/video\//, /\/bfs\/static\/jinkela\/playlist\//]
+        : [/\/bfs\/static\/jinkela\/video\//];
+    webpackBlock(earlyModernPatterns);
+    deferScripts(earlyModernPatterns);
 }
 
 // 提前拦截并捕获首屏状态 __INITIAL_STATE__ 与 __playinfo__
@@ -149,6 +156,7 @@ user.addCallback(status => {
             new PageAV();
         } else if (!listHandled) {
             webpackUnblock();
+            releaseScripts();
         }
         if (status.player && (/\/festival\//.test(location.href) || (/player\./.test(location.href) || /webplayer\/embed/.test(location.href) && !location.href.includes("ancient")))) {
             player.loadConnectPlayer();

@@ -4,7 +4,116 @@ import { objUrl, urlObj } from "../format/url";
 const appendChild = Element.prototype.appendChild;
 const insertBefore = Element.prototype.insertBefore;
 const jsonp: [string[], Function][] = [];
+
+interface DeferredScriptRecord {
+    src: string;
+    script: HTMLScriptElement;
+    type: string;
+    async: boolean;
+    defer: boolean;
+    crossOrigin: string | null;
+    noModule: boolean;
+}
+
+let scriptGateMode: 'off' | 'defer' | 'block' = 'off';
+const scriptGatePatterns: RegExp[] = [];
+const deferredScripts: DeferredScriptRecord[] = [];
+
+function addGatePatterns(patterns: readonly RegExp[]) {
+    patterns.forEach(p => {
+        if (!scriptGatePatterns.some(existing => existing.source === p.source && existing.flags === p.flags)) {
+            scriptGatePatterns.push(p);
+        }
+    });
+}
+
+/**
+ * 暂缓匹配正则的动态外链脚本注入（用于 GM.getValue 异步配置尚未返回前的竞态窗口）。
+ * 后续若确认接管旧版页面，调用 `blockScripts` 永久丢弃；若未启用旧版页面，调用 `releaseScripts` 无损重放。
+ */
+export function deferScripts(patterns: readonly RegExp[]) {
+    if (scriptGateMode !== 'block') {
+        scriptGateMode = 'defer';
+    }
+    addGatePatterns(patterns);
+}
+
+/** 永久拦截匹配正则的动态外链脚本注入，并丢弃所有暂缓队列中的脚本 */
+export function blockScripts(patterns: readonly RegExp[]) {
+    scriptGateMode = 'block';
+    addGatePatterns(patterns);
+    deferredScripts.length = 0;
+}
+
+/** 解除暂缓拦截并按原序重放暂缓的脚本（仅在未进入永久拦截状态时生效） */
+export function releaseScripts() {
+    if (scriptGateMode !== 'defer') return;
+    scriptGateMode = 'off';
+    scriptGatePatterns.length = 0;
+    const pending = deferredScripts.splice(0);
+    const target = document.body || document.head || document.documentElement;
+    if (!target) return;
+    pending.forEach(record => {
+        try {
+            const script = document.createElement('script');
+            if (record.type && record.type !== 'javascript/blocked') {
+                script.type = record.type;
+            }
+            script.async = record.async;
+            script.defer = record.defer;
+            script.noModule = record.noModule;
+            if (record.crossOrigin !== null) {
+                script.crossOrigin = record.crossOrigin;
+            }
+            if (record.script.onload) {
+                script.onload = record.script.onload;
+            }
+            if (record.script.onerror) {
+                script.onerror = record.script.onerror;
+            }
+            script.src = record.src;
+            try { record.script.remove(); } catch { }
+            appendChild.call(target, script);
+        } catch (e) {
+            debug.error('releaseScripts', record.src, e);
+        }
+    });
+}
+
+function checkScriptGate(node: any): boolean {
+    if (scriptGateMode === 'off' || !scriptGatePatterns.length) return false;
+    if (!node || (node.nodeName !== 'SCRIPT' && node.nodeName !== 'script')) return false;
+    const src: string = node.src || node.getAttribute?.('src') || '';
+    if (!src || !scriptGatePatterns.some(p => p.test(src))) return false;
+    try {
+        node.__BLOD_NEUTRALIZED__ = true;
+        node.__BLOD_ORIGINAL_SRC__ = src;
+        if (scriptGateMode === 'defer') {
+            deferredScripts.push({
+                src,
+                script: node,
+                type: node.type || '',
+                async: Boolean(node.async),
+                defer: Boolean(node.defer),
+                crossOrigin: node.crossOrigin ?? null,
+                noModule: Boolean(node.noModule),
+            });
+        }
+        node.type = 'javascript/blocked';
+        node.removeAttribute('src');
+        if (scriptGateMode === 'block') {
+            setTimeout(() => {
+                try { node.remove(); } catch { }
+            }, 0);
+        }
+    } catch (e) {
+        debug.error('checkScriptGate', src, e);
+    }
+    return true;
+}
+
 function checkJsonp(node: any) {
+    if (checkScriptGate(node)) return;
     if (node && (node.nodeName === 'SCRIPT' || node.nodeName === 'script') && node.src) {
         jsonp.forEach(d => {
             d && d[0].every(k => node.src.includes(k)) && d[1].call(node);
@@ -24,6 +133,13 @@ if (append) {
     Element.prototype.append = function (...nodes: (Node | string)[]) {
         nodes.forEach(n => checkJsonp(n));
         return append.apply(this, nodes);
+    };
+}
+const prepend = Element.prototype.prepend;
+if (prepend) {
+    Element.prototype.prepend = function (...nodes: (Node | string)[]) {
+        nodes.forEach(n => checkJsonp(n));
+        return prepend.apply(this, nodes);
     };
 }
 /**
