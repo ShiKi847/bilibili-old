@@ -1,0 +1,2468 @@
+﻿diff --git a/chrome/build.mjs b/chrome/build.mjs
+index 9cbd6233..93b779d7 100644
+--- a/chrome/build.mjs
++++ b/chrome/build.mjs
+@@ -1,58 +1,98 @@
+ import fs from 'fs-extra';
+ import esbuild from 'esbuild';
+ 
++/** 构建期轻量压缩内嵌 .css 与 .html 文本资产（保留 <script>/<pre>/<textarea> 内容不改动） */
++function minifyHtml(raw) {
++    const preserved = [];
++    let out = raw.replace(/<(script|pre|textarea)\b[^>]*>[\s\S]*?<\/\1>/gi, (m) => {
++        const idx = preserved.push(m) - 1;
++        return `<!--__PRESERVE_${idx}__-->`;
++    });
++    out = out.replace(/<style\b([^>]*)>([\s\S]*?)<\/style>/gi, (_, attrs, css) => {
++        try {
++            const minCss = esbuild.transformSync(css, { loader: 'css', minify: true }).code.trim();
++            return `<style${attrs}>${minCss}</style>`;
++        } catch {
++            return `<style${attrs}>${css}</style>`;
++        }
++    });
++    out = out
++        .replace(/<!--(?!__PRESERVE_\d+__)[\s\S]*?-->/g, '')
++        .replace(/>\s+</g, '><')
++        .replace(/\r?\n\s*/g, ' ')
++        .trim();
++    return out.replace(/<!--__PRESERVE_(\d+)__-->/g, (_, i) => preserved[Number(i)]);
++}
++
++const textMinifyPlugin = {
++    name: 'text-minify',
++    setup(build) {
++        build.onLoad({ filter: /\.css$/ }, async (args) => {
++            const raw = await fs.readFile(args.path, 'utf8');
++            const min = esbuild.transformSync(raw, { loader: 'css', minify: true }).code.trim();
++            return { contents: min, loader: 'text' };
++        });
++        build.onLoad({ filter: /\.html$/ }, async (args) => {
++            const raw = await fs.readFile(args.path, 'utf8');
++            return { contents: minifyHtml(raw), loader: 'text' };
++        });
++    }
++};
++
+ // 随机互斥标记
+ const _MUTEX_ = Math.random().toString(36).substring(2);
+ 
+ // 清空输出目录并复制资源
+ await fs.emptyDir('./dist');
+-fs.copy("./chrome/_locales", "./dist/_locales");
+-fs.copy("./chrome/images", "./dist/images");
+-fs.copy("./chrome/player", "./dist/player");
+-fs.copy("./chrome/rules", "./dist/rules");
+-fs.copy("./chrome/manifest.json", "./dist/manifest.json");
+-
+-// 打包后台脚本和内容脚本
+-esbuild.build({
+-    entryPoints: [
+-        'chrome/background.ts',
+-        'chrome/content.ts',
+-    ],
+-    target: "chrome76",
+-    bundle: true,
+-    // sourcemap: true,
+-    minify: true,
+-    outdir: 'dist',
+-    outbase: "chrome",
+-    format: 'iife',
+-    treeShaking: true,
+-    charset: 'utf8',
+-    define: {
+-        _MUTEX_: `'${_MUTEX_}'`
+-    }
+-});
+-
+-// 打包MAIN脚本
+-esbuild.build({
+-    entryPoints: [
+-        'src/index.ts'
+-    ],
+-    bundle: true,
+-    // sourcemap: true,
+-    minify: true,
+-    outdir: 'dist',
+-    outbase: "src",
+-    format: 'iife',
+-    treeShaking: true,
+-    charset: 'utf8',
+-    loader: {
+-        '.html': 'text',
+-        '.svg': 'text',
+-        ".css": 'text'
+-    },
+-    define: {
+-        _MUTEX_: `'${_MUTEX_}'`,
+-        _UserScript_: 'false', // 用户脚本标记
+-    },
+-    inject: ['@jsc/chrome'], // 替换化境变量
+-});
+\ No newline at end of file
++await Promise.all([
++    fs.copy("./chrome/_locales", "./dist/_locales"),
++    fs.copy("./chrome/images", "./dist/images"),
++    fs.copy("./chrome/player", "./dist/player"),
++    fs.copy("./chrome/rules", "./dist/rules"),
++    fs.copy("./chrome/manifest.json", "./dist/manifest.json"),
++    // 打包后台脚本和内容脚本
++    esbuild.build({
++        entryPoints: [
++            'chrome/background.ts',
++            'chrome/content.ts',
++        ],
++        target: "chrome76",
++        bundle: true,
++        // sourcemap: true,
++        minify: true,
++        outdir: 'dist',
++        outbase: "chrome",
++        format: 'iife',
++        treeShaking: true,
++        charset: 'utf8',
++        define: {
++            _MUTEX_: `'${_MUTEX_}'`
++        }
++    }),
++    // 打包MAIN脚本
++    esbuild.build({
++        entryPoints: [
++            'src/index.ts'
++        ],
++        target: "chrome76",
++        bundle: true,
++        // sourcemap: true,
++        minify: true,
++        outdir: 'dist',
++        outbase: "src",
++        format: 'iife',
++        treeShaking: true,
++        charset: 'utf8',
++        loader: {
++            '.html': 'text',
++            '.svg': 'text',
++            ".css": 'text'
++        },
++        plugins: [textMinifyPlugin],
++        define: {
++            _MUTEX_: `'${_MUTEX_}'`,
++            _UserScript_: 'false', // 用户脚本标记
++        },
++        inject: ['@jsc/chrome'], // 替换环境变量
++    })
++]);
+\ No newline at end of file
+diff --git a/src/core/comment.ts b/src/core/comment.ts
+index 4a19e0b4..50d7cf20 100644
+--- a/src/core/comment.ts
++++ b/src/core/comment.ts
+@@ -15,6 +15,8 @@ let load = false;
+ /** 用于暂存页面事件 */
+ let events: Record<string, any> = {};
+ export class Comment {
++    /** 单例实例，避免 AV/List 页与 index.ts 重复注册评论 hook */
++    private static instance?: Comment;
+     /** 还原超链接标题 */
+     static commentJumpUrlTitle = false;
+     /** 显示评论图片 */
+@@ -22,6 +24,10 @@ export class Comment {
+     /** 评论页数 */
+     protected count = 0;
+     constructor() {
++        if (Comment.instance) {
++            return Comment.instance;
++        }
++        Comment.instance = this;
+         Feedback = undefined;
+         loading = false;
+         load = false;
+diff --git a/src/core/player.ts b/src/core/player.ts
+index 1c0deb6a..97f8ced0 100644
+--- a/src/core/player.ts
++++ b/src/core/player.ts
+@@ -344,7 +344,7 @@ class Player {
+                             }
+                         }
+                     }
+-                })
++                }, 100, 15)
+             }
+             user.userStatus!.danmakuProtect && this.danmakuProtect();
+         });
+@@ -433,11 +433,19 @@ class Player {
+             ], true)
+         }
+     }
+-    /** 备份播放器设置 */
++    /** 备份播放器设置（仅内容变更时写回存储，避免每次切页无效 IPC 写盘） */
+     protected playerSettings() {
+         const local = localStorage.getItem('bilibili_player_settings');
+         if (local) {
+-            GM.setValue('bilibili_player_settings', local);
++            try {
++                const serialized = typeof local === 'string' ? local : JSON.stringify(local);
++                if (window.sessionStorage.getItem('__blod_ps_sync') !== serialized) {
++                    window.sessionStorage.setItem('__blod_ps_sync', serialized);
++                    GM.setValue('bilibili_player_settings', local);
++                }
++            } catch {
++                GM.setValue('bilibili_player_settings', local);
++            }
+         } else {
+             GM.getValue('bilibili_player_settings').then(d => {
+                 d && localStorage.setItem('bilibili_player_settings', d);
+@@ -447,18 +455,19 @@ class Player {
+     /** 正在更新播放器 */
+     protected updating = false;
+     /**
+-     * 加载播放器
++     * 加载播放器（并行预取 jQuery 与播放器组件/样式，缩短起播冷启动耗时）
+      * @param force 强制更新
+      */
+     async loadplayer(force = false) {
+-        if (!(<any>window).jQuery) await loadScript(URLS.JQUERY);
++        const jqueryReady = (<any>window).jQuery ? Promise.resolve(true) : loadScript(URLS.JQUERY);
+         try {
+             if (user.userStatus!.bilibiliplayer) {
+                 if (_UserScript_) {
+-                    const data = await Promise.all([
++                    const dataPromise = Promise.all([
+                         GM.getValue<string>('bilibiliplayer'),
+                         GM.getValue<string>('bilibiliplayerstyle')
+                     ]);
++                    const data = await dataPromise;
+                     if (force || !data[0] || !data[1]) {
+                         if (this.updating) throw new Error('一次只能运行一个更新实例！');
+                         this.updating = true;
+@@ -499,24 +508,28 @@ class Player {
+                         GM.setValue('bilibiliplayer', data[0]);
+                         GM.setValue('bilibiliplayerstyle', data[1]);
+                     }
+-                    (0, eval)(`${data[0]}\n//@ sourceURL=bilibiliplayer.js`);
++                    // 样式不依赖 jQuery，先注入；脚本执行前确保 jQuery 就绪
+                     addCss(data[1], `bilibiliplayer-${BLOD.version}`);
++                    await jqueryReady;
++                    (0, eval)(`${data[0]}\n//@ sourceURL=bilibiliplayer.js`);
+                     GM.setValue('version', BLOD.version);
+ 
+                 } else {
+-                    await Promise.all([
+-                        GM.executeScript('player/video.js', true)
+-                            .then(d => loadScript(d)),
+-                        GM.insertCSS('player/video.css', true)
+-                            .then(d => loadStyle(d))
++                    const cssDone = GM.insertCSS('player/video.css', true).then(d => loadStyle(d));
++                    const [scriptUrl] = await Promise.all([
++                        GM.executeScript('player/video.js', true),
++                        jqueryReady
+                     ]);
++                    await Promise.all([loadScript(scriptUrl), cssDone]);
+                 }
+             } else {
++                await jqueryReady;
+                 await loadScript(URLS.VIDEO);
+                 addCss('.bilibili-player-video-progress-detail-img {transform: scale(0.333333);transform-origin: 0px 0px;}', 'detail-img');
+             }
+         } catch (e) {
+             this.updating || toast.error('播放器加载失败！', '已回滚~', e)();
++            await jqueryReady.catch(() => { });
+             await loadScript(URLS.VIDEO);
+             addCss('.bilibili-player-video-progress-detail-img {transform: scale(0.333333);transform-origin: 0px 0px;}', 'detail-img');
+         }
+diff --git a/src/core/url.ts b/src/core/url.ts
+index 41c6a822..8dd9967d 100644
+--- a/src/core/url.ts
++++ b/src/core/url.ts
+@@ -53,16 +53,24 @@ class UrlCleaner {
+         window.addEventListener("mousedown", e => this.anchorClick(e));
+         // 处理右键菜单
+         window.addEventListener("contextmenu", e => this.anchorClick(e));
+-        // 页面载入完成处理
++        // 页面载入完成处理（地址栏立即净化，全页链接改由空闲期批量处理，避免阻塞首屏）
+         document.addEventListener("DOMContentLoaded", () => {
+             this.location();
+-            this.anchor(document.querySelectorAll("a"));
++            const scheduleIdle = (window as any).requestIdleCallback || ((cb: () => void) => setTimeout(cb, 1000));
++            scheduleIdle(() => this.anchor(document.querySelectorAll("a")));
+         }, { once: true });
+     }
+     /** 净化url */
+     clear(str: string) {
++        if (!str || str.startsWith('javascript:') || str.startsWith('mailto:') || str.startsWith('#') || str.includes('passport.bilibili.com')) {
++            return str;
++        }
++        // 快速短路：既无查询参数也无 BV 号，直接原样返回
++        if (!str.includes('?') && !/[Bb][Vv]1/.test(str)) {
++            return str;
++        }
+         const url = new URL(str);
+-        if (url && !str.includes('passport.bilibili.com')) {
++        if (url) {
+             const params = url.params;
+             // 旧版页面一般不支持bvid，转化为aid
+             if (params.bvid) {
+@@ -72,24 +80,31 @@ class UrlCleaner {
+             if (params.aid && !Number(params.aid)) {
+                 params.aid = <string>AV.fromBV(<string>params.aid);
+             }
+-            // 通杀
+-            paramsSet.forEach(d => { delete params[d]; });
++            // 通杀（仅遍历实际存在的参数键）
++            for (const key in params) {
++                if (paramsSet.has(key)) {
++                    delete params[key];
++                }
++            }
+             // 点杀
+-            paramArr.forEach(d => {
+-                if (params[d[0]]) {
+-                    if (d[1].includes(<string>params[d[0]])) {
+-                        delete params[d[0]];
+-                    }
++            for (let i = 0; i < paramArr.length; i++) {
++                const [k, vals] = paramArr[i];
++                if (params[k] && vals.includes(<string>params[k])) {
++                    delete params[k];
+                 }
+-            });
++            }
+             url.base = AV.fromStr(url.base);
+             url.hash && (url.hash = AV.fromStr(url.hash));
+             return url.toJSON();
+-        } else return str;
++        }
++        return str;
+     }
+     /** 净化URL */
+     location() {
+-        this.updateLocation(this.clear(location.href));
++        const cleaned = this.clear(location.href);
++        if (cleaned !== location.href) {
++            this.updateLocation(cleaned);
++        }
+     }
+     /** 更新URL而不触发重定向 */
+     updateLocation(url: string, fun?: 'push') {
+@@ -114,11 +129,16 @@ class UrlCleaner {
+         this.anchor(<any>[f]);
+     }
+     /** 净化a标签 */
+-    anchor(list: NodeListOf<HTMLAnchorElement>) {
+-        list.forEach(d => {
+-            if (!d.href) return;
+-            d.href = this.clear(d.href);
+-        });
++    anchor(list: NodeListOf<HTMLAnchorElement> | HTMLAnchorElement[]) {
++        for (let i = 0; i < list.length; i++) {
++            const d = list[i];
++            const href = d.href;
++            if (!href) continue;
++            const cleaned = this.clear(href);
++            if (cleaned !== href) {
++                d.href = cleaned;
++            }
++        }
+     }
+ }
+ /** url净化组件 */
+diff --git a/src/page/av.ts b/src/page/av.ts
+index 2fcde483..2c2b7d35 100644
+--- a/src/page/av.ts
++++ b/src/page/av.ts
+@@ -57,13 +57,20 @@ export class PageAV extends Page {
+     /** 同步合集面板UI（切P重载播放器后需重新应用） */
+     protected updatePlaylistUI?: () => void;
+ 
+-    protected like: Like;
++    protected like!: Like;
+ 
+     protected webpackJsonp = true;
+ 
+     protected keepInitialState = true;
+ 
+-    protected neutralizeScriptPatterns = modernVideoScriptPatterns;
++    protected neutralizeScriptPatterns: readonly RegExp[] = modernVideoScriptPatterns;
++
++    /** 是否在视频详情加载时挂载合集播单（PageList 由列表逻辑接管，置 false） */
++    protected enableUgcSection = true;
++
++    /** 详情关联动态 hook 注销器（防止切视频重复注册泄漏） */
++    protected removeStatHook?: () => void;
++    protected removePlaytagHook?: () => void;
+ 
+     protected get aid() {
+         return BLOD.aid;
+@@ -73,11 +80,29 @@ export class PageAV extends Page {
+         BLOD.aid = v;
+     }
+ 
+-    constructor() {
++    constructor(autoInit = true) {
+         super(html);
++        if (autoInit) {
++            this.initBaseState();
++            this.resolveInitialAid();
++            this.prefetchDetail();
++            this.setupAvHooks();
++            this.activityHook();
++            this.updateDom();
++            // 确保新版脚本若在切页前把地址栏改回 BV 号，在旧版脚本读取路由前还原为 av 号
++            urlCleaner.location();
++        }
++    }
++
++    /** 捕获首屏状态并锁死 __INITIAL_STATE__ */
++    protected initBaseState() {
+         this.rawInitialState = getInitialVideoState() || (window as any).__INITIAL_STATE__;
+         lockInitialState();
+         propertyHook(window, '__INITIAL_STATE__', undefined);
++    }
++
++    /** 从 URL 或首屏状态提取初始 aid */
++    protected resolveInitialAid() {
+         if (!this.aid) {
+             location.href.replace(/av\d+/i, d => this.aid = <any>d.slice(2));
+             if (!this.aid) {
+@@ -90,17 +115,23 @@ export class PageAV extends Page {
+                 this.aid = Number(this.rawInitialState.aid);
+             }
+         }
++    }
++
++    /** 首屏状态缺失完整分P信息时提前并发预请求 view/detail */
++    protected prefetchDetail() {
+         if (this.aid && (!this.rawInitialState || !this.rawInitialState.videoData?.cid || !Array.isArray(this.rawInitialState.videoData?.pages) || !this.rawInitialState.videoData.pages.length)) {
+             this.detailPromise = apiViewDetail(Number(this.aid));
+         }
++    }
++
++    /** 注册旧版视频页通用 Hook 与组件 */
++    protected setupAvHooks() {
+         new Comment();
+         this.like = new Like();
+         propertyHook(window, '__playinfo__', undefined);
+         location.href.includes("/s/video") && urlCleaner.updateLocation(location.href.replace("s/video", "video"));
+         this.enLike();
+         this.aidLostCheck();
+-        this.activityHook();
+-        // this.biliUIcomponents();
+         this.favCode();
+         this.tagTopic();
+         this.menuConfig();
+@@ -113,9 +144,6 @@ export class PageAV extends Page {
+         this.exp();
+         Header.primaryMenu();
+         Header.banner();
+-        this.updateDom();
+-        // 确保新版脚本若在切页前把地址栏改回 BV 号，在旧版脚本读取路由前还原为 av 号
+-        urlCleaner.location();
+     }
+ 
+     /**
+@@ -273,27 +301,33 @@ export class PageAV extends Page {
+             if (res.data.View) {
+                 this.syncDocumentTitle(res.data.View.title);
+                 const stat = res.data.View.stat || {};
+-                const response = `{ "code": 0, "message": "0", "ttl": 1, "data": ${JSON.stringify(stat)} }`;
+-                xhrHook.async('/x/web-interface/archive/stat?', undefined, async () => {
+-                    // 原接口被429，使用本处数据替代
++                this.removeStatHook?.();
++                this.removeStatHook = xhrHook.async('/x/web-interface/archive/stat?', undefined, async () => {
++                    // 原接口被429，使用本处数据替代（按需序列化）
++                    const response = `{ "code": 0, "message": "0", "ttl": 1, "data": ${JSON.stringify(stat)} }`;
+                     return { response, responseText: response, responseType: 'json' };
+                 });
+                 Promise.resolve().then(() => {
+                     user.userStatus!.staff && res.data.View.staff && this.staff(res.data.View.staff);
+                 });
+-                if (user.userStatus!.ugcSection && res.data.View.ugc_season) {
++                if (this.enableUgcSection && user.userStatus!.ugcSection && res.data.View.ugc_season) {
+                     this.ugcSection(res.data.View.ugc_season, res.data.View.owner);
+                 }
+                 // 记录视频数据
+                 videoInfo.aidDatail(res.data.View);
+             }
+             if (res.data.Related) {
+-                const response = JSON.stringify(res.data.Related.map((d: any) => {
+-                    return [d.pic, d.aid, d.title, d.stat ? d.stat.view : '', d.stat ? d.stat.danmaku : '', , d.stat ? d.stat.favorite : ''];
+-                }));
+-                xhrHook.async('comment.bilibili.com/playtag', undefined, async () => {
+-                    // 推荐视频接口404
+-                    return { response, responseText: response, responseType: 'json' };
++                const related = res.data.Related;
++                let cachedResponse: string | undefined;
++                this.removePlaytagHook?.();
++                this.removePlaytagHook = xhrHook.async('comment.bilibili.com/playtag', undefined, async () => {
++                    // 推荐视频接口404（按需序列化并缓存）
++                    if (cachedResponse === undefined) {
++                        cachedResponse = JSON.stringify(related.map((d: any) =>
++                            [d.pic, d.aid, d.title, d.stat ? d.stat.view : '', d.stat ? d.stat.danmaku : '', , d.stat ? d.stat.favorite : '']
++                        ));
++                    }
++                    return { response: cachedResponse, responseText: cachedResponse, responseType: 'json' };
+                 }, false);
+             }
+         }
+@@ -547,7 +581,23 @@ export class PageAV extends Page {
+         switchVideo(() => this.updatePlaylistUI?.());
+     }
+ 
+-    /** hook合集切p回调 */
++    /** 更新切集/切P后的地址栏（子类 PageList 可覆写为列表 URL） */
++    protected updatePartUrl(aid: number, targetP: number, sameAid: boolean) {
++        const pParam = targetP > 1 ? `/?p=${targetP}` : '';
++        const targetUrl = `/video/av${aid}${pParam}`;
++        if (sameAid) {
++            const curUrl = location.pathname + location.search;
++            if (targetP === 1 && curUrl === `/video/av${aid}/?p=1`) {
++                history.replaceState(history.state, '', targetUrl);
++            } else if (curUrl !== targetUrl && curUrl !== `/video/av${aid}/${pParam ? `?p=${targetP}` : ''}`) {
++                history.pushState(history.state, '', targetUrl);
++            }
++        } else {
++            history.pushState(history.state, '', targetUrl);
++        }
++    }
++
++    /** hook合集/播单切p回调 */
+     protected callAppointPart = (p: number, state: Record<'aid' | 'cid', number>) => {
+         if (this.destroy) return Reflect.deleteProperty(window, 'callAppointPart');
+         this.aid = state.aid;
+@@ -558,14 +608,7 @@ export class PageAV extends Page {
+             const sameAid = Number(vue.$store.state.aid) === Number(state.aid);
+             vue.setP(targetP);
+             if (sameAid) {
+-                const pParam = targetP > 1 ? `/?p=${targetP}` : '';
+-                const targetUrl = `/video/av${state.aid}${pParam}`;
+-                const curUrl = location.pathname + location.search;
+-                if (targetP === 1 && curUrl === `/video/av${state.aid}/?p=1`) {
+-                    history.replaceState(history.state, '', targetUrl);
+-                } else if (curUrl !== targetUrl && curUrl !== `/video/av${state.aid}/${pParam ? `?p=${targetP}` : ''}`) {
+-                    history.pushState(history.state, '', targetUrl);
+-                }
++                this.updatePartUrl(state.aid, targetP, true);
+                 return;
+             }
+             // 评论和标签通过修改组件aid刷新
+@@ -577,9 +620,11 @@ export class PageAV extends Page {
+                     vue.pages = d.View.pages || [];
+                     vue.setP(targetP);
+                     // 下方视频推荐
+-                    document.querySelector<any>('#recommend_report')?.__vue__.init(d.Related);
++                    document.querySelector<any>('#recommend_report')?.__vue__?.init(d.Related);
+                     // 标签
+-                    document.querySelector<any>('#v_tag').__vue__.$data.tags = d.Tags;
++                    try {
++                        document.querySelector<any>('#v_tag').__vue__.$data.tags = d.Tags;
++                    } catch { }
+                     // 记录视频数据
+                     videoInfo.aidDatail(d.View);
+                     this.syncDocumentTitle(d.View?.title);
+@@ -598,15 +643,16 @@ export class PageAV extends Page {
+                         if (this._isStaffMode) {
+                             this.restoreSingleUp(d.Card?.card);
+                         }
++                        if (!this.enableUgcSection) {
++                            vue.$nextTick(() => vue.$forceUpdate());
++                        }
+                     }
+                 })
+                 .catch(e => {
+                     toast.error('更新视频信息失败', e)();
+                 })
+                 .finally(() => {
+-                    // 切换合集视频时保留p参数，避免刷新后分P信息丢失
+-                    const pParam = targetP > 1 ? `/?p=${targetP}` : '';
+-                    history.pushState(history.state, '', `/video/av${state.aid}${pParam}`);
++                    this.updatePartUrl(state.aid, targetP, false);
+                 });
+         }
+     }
+diff --git a/src/page/header.ts b/src/page/header.ts
+index 708a74fc..70b72b62 100644
+--- a/src/page/header.ts
++++ b/src/page/header.ts
+@@ -15,8 +15,8 @@ import cssMessage from '../css/message.css';
+ import { DynamicBannerRenderer } from "../core/banner-render";
+ import type { BannerConfig } from "../core/banner-render";
+ 
+-const dynamicNewFetchHook = new FetchHook("api.vc.bilibili.com/dynamic_svr/v1/dynamic_svr/dynamic_new");
+-const iframeJSFetchHook = new FetchHook("/index.");
++let dynamicNewFetchHook: FetchHook | null = null;
++let iframeJSFetchHook: FetchHook | null = null;
+ function isDynamicNavPage(): boolean {
+     return location.href.includes('t.bilibili.com/pages/nav/index');
+ }
+@@ -228,12 +228,40 @@ export class Header {
+         }, false);
+     }
+     // 已失效 2023-09-18
+-    /** 顶栏动图 */
++    /** 顶栏动图（按需还原精简索引结构） */
+     protected static indexIcon() {
+         jsonpHook.async("api.bilibili.com/x/web-interface/index/icon", undefined, async () => {
++            const item = subArray(indexIcon.fix) as [string, string, string, (string | string[])?];
++            const [id, title, rawIcon, rawLinks] = item;
++            const icon = rawIcon.startsWith('p/')
++                ? `https://i0.hdslb.com/bfs/activity-plat/${rawIcon.slice(2)}`
++                : /^[012]\//.test(rawIcon)
++                    ? `https://i${rawIcon[0]}.hdslb.com/bfs/active/${rawIcon.slice(2)}`
++                    : rawIcon;
++            const expandLink = (u: string) => u.startsWith('?')
++                ? `https://search.bilibili.com/all?keyword=${u.slice(1)}`
++                : u;
++            const links = rawLinks === undefined
++                ? [`https://search.bilibili.com/all?keyword=${encodeURIComponent(title)}`]
++                : Array.isArray(rawLinks)
++                    ? rawLinks.map(expandLink)
++                    : [expandLink(rawLinks)];
+             return {
+                 code: 0,
+-                data: subArray(indexIcon.fix),
++                data: {
++                    id,
++                    type: "fix",
++                    title,
++                    deltime: "0",
++                    posttime: "0",
++                    edittime: "0",
++                    sttime: "0",
++                    endtime: "0",
++                    state: "1",
++                    icon,
++                    weight: "0",
++                    links
++                },
+                 message: "0",
+                 ttl: 1
+             }
+@@ -347,7 +375,11 @@ export class Header {
+         this.oldHeader.className = 'z-top-container has-menu';
+         this.hookHeadV2();
+         this.feedCount();
+-        poll(() => document.readyState === 'complete', () => this.styleClear());
++        if (document.readyState === 'complete') {
++            this.styleClear();
++        } else {
++            window.addEventListener('load', () => this.styleClear(), { once: true });
++        }
+     }
+ 
+     /** 动态面板API注入 */
+@@ -540,14 +572,10 @@ export class Header {
+ 
+     /** 查找页面中的顶栏目标占位节点 */
+     public findHeaderTarget(): HTMLElement | null {
+-        return document.querySelector<HTMLElement>('#internationalHeader')
+-            || document.querySelector<HTMLElement>('#biliMainHeader')
+-            || document.querySelector<HTMLElement>('#bili-header-container')
+-            || document.querySelector<HTMLElement>('#home_nav')
+-            || document.querySelector<HTMLElement>('.bili-header__bar')
+-            || ((location.host === "space.bilibili.com" || location.host === "t.bilibili.com")
+-                ? document.querySelector<HTMLElement>('.bili-header')
+-                : null);
++        const selector = (location.host === "space.bilibili.com" || location.host === "t.bilibili.com")
++            ? '#internationalHeader, #biliMainHeader, #bili-header-container, #home_nav, .bili-header__bar, .bili-header'
++            : '#internationalHeader, #biliMainHeader, #bili-header-container, #home_nav, .bili-header__bar';
++        return document.querySelector<HTMLElement>(selector);
+     }
+     /** 清理新版顶栏写入的不兼容 window.UserStatus，避免旧版 header.js 跳过初始化 */
+     protected static cleanIncompatibleUserStatus() {
+@@ -593,15 +621,20 @@ export class Header {
+                 this.loadOldHeader(d);
+             });
+         }
+-        // 远古顶栏
++        // 远古顶栏（现代页面完成加载或已挂载新版顶栏后立即停轮询，避免空跑 3 分钟）
+         if (!this.isAncientHeadPolling) {
+             this.isAncientHeadPolling = true;
+-            poll(() => document.querySelector<HTMLElement>('.z_top_container'), d => {
++            poll(() => {
++                const el = document.querySelector<HTMLElement>('.z_top_container');
++                if (el) return el;
++                return (this.oldHeadLoaded || document.readyState === 'complete') ? ('__STOP__' as const) : null;
++            }, d => {
+                 this.isAncientHeadPolling = false;
++                if (d === '__STOP__') return;
+                 this.loadOldHeader(d);
+                 const ancientHead = document.querySelector<HTMLElement>('.header');
+                 if (ancientHead) ancientHead.style.display = 'none';
+-            });
++            }, 100, 15);
+         }
+         // poll(() => document.querySelector<HTMLElement>('.international-footer'), d => this.loadOldFooter(d));
+         // poll(() => document.querySelector<HTMLElement>('#biliMainFooter'), d => this.loadOldFooter(d));
+@@ -819,13 +852,15 @@ export class Header {
+             })
+     }
+     static dynamicBanner = false;
+-    /** 顶栏样式修复 */
++    /** 顶栏样式修复（合并单次注入，配合 addCss 去重避免重复重算样式） */
+     protected static styleFix() {
+-        addCss(".nav-item.live {width: auto;}.lt-row {display: none !important;} .bili-header-m #banner_link{background-size: cover;background-position: center !important;}", 'lt-row-fix');
+-        addCss(cssAvatarAnimation, "avatarAnimation");
+-        // 使用 backdrop-filter 给 nav-mask 加模糊，替代 blur-bg
+-        addCss('.nav-menu .blur-bg{display: none !important;}', 'hide-blur-bg');
+-        addCss('.nav-menu .nav-mask{background: rgba(255,255,255,0.4) !important; backdrop-filter: blur(4px) !important; -webkit-backdrop-filter: blur(20px) !important;}', 'nav-mask-blur');
++        addCss(
++            `.nav-item.live{width:auto}.lt-row{display:none!important}.bili-header-m #banner_link{background-size:cover;background-position:center!important}` +
++            `.nav-menu .blur-bg{display:none!important}` +
++            `.nav-menu .nav-mask{background:rgba(255,255,255,.4)!important;backdrop-filter:blur(4px)!important;-webkit-backdrop-filter:blur(20px)!important}` +
++            cssAvatarAnimation,
++            'old-header-style-fix'
++        );
+     }
+     /** 禁用新版顶栏相关样式 */
+     protected async styleClear() {
+@@ -866,11 +901,8 @@ export class Header {
+             }
+             dynamicNumCalled = true;
+             try {
+-                const res = await fetch('https://api.bilibili.com/x/web-interface/dynamic/entrance?alltype_offset=0&video_offset=0&article_offset=0&web_location=333.1007', {
+-                    credentials: 'include'
+-                });
+-                const json = await res.json();
+-                const count: number = json?.data?.update_info?.item?.count ?? 0;
++                await Header.fetchEntrance();
++                const count = Header.dynamicNewCounts.video;
+                 const response = JSON.stringify({ code: 0, message: 'OK', ttl: 1, data: { new_num: count, update_num: count } });
+                 return { response, responseText: response };
+             } catch {
+@@ -884,8 +916,11 @@ export class Header {
+     }
+     /** 修复动态面板历史分割线 */
+     protected hookIframeJS() {
+-        // 使用提前初始化的 FetchHook 拦截 JS 文件
++        if (!iframeJSFetchHook) {
++            iframeJSFetchHook = new FetchHook("/index.");
++        }
+         iframeJSFetchHook.response(async (res) => {
++            if (!res.url.includes('.js')) return;
+             try {
+                 let js = await res.text();
+                 if (!js) return;
+@@ -902,7 +937,9 @@ export class Header {
+     }
+ 
+     protected hookDynamicNew() {
+-        // 使用提前初始化的 FetchHook 设置响应拦截
++        if (!dynamicNewFetchHook) {
++            dynamicNewFetchHook = new FetchHook("api.vc.bilibili.com/dynamic_svr/v1/dynamic_svr/dynamic_new");
++        }
+         dynamicNewFetchHook.response(async (res) => {
+             const url = res.url;
+             const isArticle = url.includes("type_list=64") || url.includes("type_list=%36%34");
+diff --git a/src/page/list.ts b/src/page/list.ts
+index 90257b8f..c310aa0d 100644
+--- a/src/page/list.ts
++++ b/src/page/list.ts
+@@ -1,35 +1,15 @@
+ import { BLOD } from "../core/bilibili-old";
+-import { Comment } from "../core/comment";
+-import { switchVideo } from "../core/observer";
+ import { player } from "../core/player";
+ import { sessionStorage } from "../core/storage";
+ import { toast } from "../core/toast";
+-import { Like } from "../core/ui/like";
+ import { urlCleaner } from "../core/url";
+-import { user } from "../core/user";
+ import { videoInfo } from "../core/video-info";
+-import cssUplist from '../css/uplist.css';
+-import html from '../html/list.html';
+-import { IAidInfo, IStaf, jsonCheck } from "../io/api";
+-import { apiArticleCards } from "../io/api-article-cards";
+-import { apiBiliplusView } from "../io/api-biliplus-view";
+-import { apiRelation } from "../io/api-relation";
+-import { apiViewDetail, ApiViewDetail } from "../io/api-view-detail";
+-import menuConfig from '../json/sort.txt';
++import { IAidInfo, jsonCheck } from "../io/api";
+ import toview from '../json/toview.json';
+ import { AV } from "../utils/av";
+ import { addCss } from "../utils/element";
+ import { objUrl, urlObj } from "../utils/format/url";
+-import { propertyHook } from "../utils/hook/method";
+-import { jsonpHook } from "../utils/hook/node";
+-import { webpackHook } from "../utils/hook/webpack";
+-import { xhrHook } from "../utils/hook/xhr";
+-import { poll } from "../utils/poll";
+-import { Scrollbar } from "../utils/scrollbar";
+-import { PageBangumi } from "./bangumi";
+-import { getInitialVideoState, lockInitialState } from "../index";
+-import { Header } from "./header";
+-import { Page } from "./page";
++import { PageAV } from "./av";
+ 
+ const modernListScriptPatterns = [
+     /\/bfs\/static\/jinkela\/video\//,
+@@ -42,36 +22,14 @@ const modernListScriptPatterns = [
+ /**
+  * /list/ 页面处理器
+  *
+- * 将 /list/{uid}（UP主投稿列表"播放全部"）和 /list/ml{id}（收藏夹"播放全部"）
+- * 重写为旧版AV页，并通过播单数据注入实现列表连续播放。
+- *
+- * 参照 av.ts 的 ugcSection() 方法，将列表数据以 toview 格式注入播放器启动参数，
+- * 从而在播放器右侧面板中显示播放列表，支持列表内切换视频。
+- *
+- * 相比原 PagePlaylist 的播单模拟方案，此方案不依赖旧版播单页面的 JSONP 初始化流程，
+- * 避免了"当前视频不在此播单"等错误。
++ * 继承 PageAV 复用全部旧版视频页基础设施，并将 /list/{uid}（UP主投稿列表）
++ * 与 /list/ml{id}（收藏夹播放全部）的列表数据以 toview 格式注入播放器启动参数。
+  */
+-export class PageList extends Page {
+-
+-    /** 原始首屏状态备份 */
+-    protected rawInitialState: any;
+-
+-    /** 预请求的详情数据 Promise */
+-    protected detailPromise?: Promise<any>;
+-
+-    /** 销毁标记 */
+-    protected destroy = false;
+-
+-    /** 标题同步代数，防止切视频或跳转番剧后旧定时器回写过期标题 */
+-    protected titleSyncToken = 0;
+-
+-    protected like: Like;
+-
+-    protected webpackJsonp = true;
++export class PageList extends PageAV {
+ 
+-    protected keepInitialState = true;
++    protected neutralizeScriptPatterns: readonly RegExp[] = modernListScriptPatterns;
+ 
+-    protected neutralizeScriptPatterns = modernListScriptPatterns;
++    protected enableUgcSection = false;
+ 
+     /** 原始URL查询参数 */
+     protected route: Record<string, string | number>;
+@@ -100,37 +58,21 @@ export class PageList extends Page {
+     /** URL是否已修改为列表格式 */
+     protected urlUpdated = false;
+ 
+-    /** 合作UP主模式 */
+-    protected _isStaffMode = false;
+-
+-    /** 合作UP主卡片容器 */
+-    protected _staffContainer: HTMLElement | null = null;
+-
+-    protected get aid() {
+-        return BLOD.aid;
+-    }
+-
+-    protected set aid(v) {
+-        BLOD.aid = v;
+-    }
+-
+     constructor() {
+-        super(html);
+-        this.rawInitialState = getInitialVideoState() || (window as any).__INITIAL_STATE__;
+-        lockInitialState();
+-        propertyHook(window, '__INITIAL_STATE__', undefined);
++        super(false);
++        this.initBaseState();
+         this.neutralizeOriginalScripts();
+ 
+         this.route = urlObj(location.href);
+-        this.isFromList = /\/list\//.test(location.pathname); 
+-        
++        this.isFromList = /\/list\//.test(location.pathname);
++
+         // 防止热刷新死循环
++        const params = new URLSearchParams(location.search);
+         if (/\/video\/av\d+(\?.*)?$/.test(location.pathname)) {
+             const match = location.pathname.match(/\/video\/av(\d+)/);
+             if (match) {
+                 this.aid = Number(match[1]);
+             }
+-            const params = new URLSearchParams(location.search);
+             if (params.get('sid')) this.route.sid = params.get('sid') || '';
+             if (params.get('business')) this.route.business = params.get('business') || '';
+             if (params.get('business_id')) this.route.business_id = params.get('business_id') || '';
+@@ -141,46 +83,18 @@ export class PageList extends Page {
+                 this.isFromList = true;
+             }
+         } else {
+-            const params = new URLSearchParams(location.search);
+             if (params.get('p')) {
+                 this.route.p = params.get('p') || '1';
+             }
+             this.parseListInfo();
+             this.extractAid();
+         }
+-        if (this.aid && (!this.rawInitialState || !this.rawInitialState.videoData?.cid || !Array.isArray(this.rawInitialState.videoData?.pages) || !this.rawInitialState.videoData.pages.length)) {
+-            this.detailPromise = apiViewDetail(Number(this.aid));
+-        }
+-        
+-        this.like = new Like();
+-
+-        new Comment();
+-        propertyHook(window, '__playinfo__', undefined);
+-
+-        // ======== AV页基础功能 ========
+-        this.enLike();
+-        this.aidLostCheck();
+-        this.favCode();
+-        this.tagTopic();
+-        this.menuConfig();
+-        this.ancientHeader();
+-        this.hyperLink();
+-        this.embedPlayer();
+-        this.elecShow();
+-        this.biliUIcomponents();
+-        this.crumbFirstLink();
+-        this.exp();
+-        Header.primaryMenu();
+-        Header.banner();
+-
+-        // ======== 列表播放初始化（异步） ========
++
++        this.prefetchDetail();
++        this.setupAvHooks();
+         this.initList();
+     }
+ 
+-    // ===================================================================
+-    //  列表相关方法
+-    // ===================================================================
+-
+     /** 解析列表URL，确定listId和listType */
+     protected parseListInfo() {
+         const href = BLOD.path.join('/');
+@@ -195,18 +109,16 @@ export class PageList extends Page {
+             // /list/{uid} — UP主投稿列表或其他列表
+             const uidMatch = href.match(/\/list\/(\d+)/);
+             if (uidMatch) {
+-                this.upUid = Number(uidMatch[1]); // 保存UP主uid
++                this.upUid = Number(uidMatch[1]);
+                 this.listId = Number(uidMatch[1]);
+                 this.listType = 1; // 默认为space类型
+             }
+         }
+ 
+         // 检测 sid 参数（UP主自建视频列表/合集）
+-        // 对于series，biz_id应该是uid，sid作为额外参数
+         if (this.route.sid) {
+             this.listType = 5; // space_series
+             this.seriesId = Number(this.route.sid);
+-            // listId 保持为 uid（如果已解析）或用upUid
+             if (!this.listId) {
+                 this.listId = this.upUid;
+             }
+@@ -233,7 +145,7 @@ export class PageList extends Page {
+         }
+     }
+ 
+-    protected extractAid() {    
++    protected extractAid() {
+         if (this.route.aid && Number(this.route.aid)) {
+             this.aid = Number(this.route.aid);
+         } else if (this.route.bvid) {
+@@ -242,7 +154,6 @@ export class PageList extends Page {
+             this.aid = Number(this.route.oid);
+         }
+ 
+-
+         if (this.aid) {
+             const params: Record<string, string | number> = {};
+             if (this.route.sid) params.sid = this.route.sid;
+@@ -259,35 +170,14 @@ export class PageList extends Page {
+         }
+     }
+ 
+-    /**
+-     * 列表播放初始化（异步）
+-     *
+-     * 流程：
+-     * 1. 注册播单数据注入回调（同步，在播放器启动前完成）
+-     * 2. 注册切P回调
+-     * 3. 获取列表数据（异步）
+-     * 4. 替换DOM（等待数据获取完成，确保播放器启动时数据已就绪）
+-     */
++    /** 列表播放初始化（异步） */
+     protected async initList() {
+         sessionStorage.setItem("player_last_filter_tab_info", 3);
+-        // 注册播单数据注入回调
+-        // 当播放器启动（EmbedPlayer）时，此回调将 toview 数据以 playlist 参数注入启动命令
++
+         player.addModifyArgument(args => {
+-            if (this.destroy) return;
+-            if (!this.listDataReady) return;
++            if (this.destroy || !this.listDataReady) return;
+             sessionStorage.setItem("player_last_filter_tab_info", 3);
+ 
+-            console.log('player.addModifyArgument: before updateListUrl', { 
+-                urlUpdated: this.urlUpdated, 
+-                isFromList: this.isFromList, 
+-                aid: this.aid,
+-                isMl: this.isMl,
+-                listType: this.listType,
+-                listId: this.listId,
+-                upUid: this.upUid,
+-                seriesId: this.seriesId
+-            });
+-
+             // 播放器第一次初始化时，修改URL为列表格式
+             if (!this.urlUpdated && this.isFromList) {
+                 this.updateListUrl(this.aid);
+@@ -310,7 +200,6 @@ export class PageList extends Page {
+             set: () => true
+         });
+ 
+-        // 获取列表数据
+         try {
+             await this.fetchListData();
+         } catch (e) {
+@@ -353,28 +242,24 @@ export class PageList extends Page {
+             tid: this.route.tid || 0,
+         };
+ 
+-        // 对于series (type=5)，使用 sid 作为 biz_id
+         if (this.listType === 5 && this.seriesId) {
+             baseParams.biz_id = this.seriesId;
+         }
+ 
+-        let allMediaList: IAidInfo[] = [];
++        const allMediaList: IAidInfo[] = [];
+         let pn = 1;
+         let hasMore = true;
+         let lastItemId = 0;
+ 
+         while (hasMore) {
+             const params: Record<string, any> = { ...baseParams, pn };
+-            
++
+             if (pn === 1) {
+-                // 仅当 URL 没有指定 oid 时，使用 with_current 定位当前视频
+-                // 如果指定了 oid，应该从列表开头开始获取完整数据
+                 if (!this.route.oid && !this.route.bvid) {
+                     params.with_current = true;
+                     if (this.aid) params.oid = this.aid;
+                 }
+             } else {
+-                // 后续页使用上一页最后一个项目的 id 作为游标
+                 params.oid = lastItemId;
+             }
+ 
+@@ -384,20 +269,14 @@ export class PageList extends Page {
+             const data = jsonCheck(json);
+ 
+             if (data.data?.media_list?.length) {
+-                // 游标分页时，第一项会与上一页最后一项重复，跳过它
+                 const itemsToAdd = pn === 1 ? data.data.media_list : data.data.media_list.slice(1);
+-                
+                 allMediaList.push(...itemsToAdd);
+-                
+-                // 记录视频信息（用于播放器元数据展示）
+-                itemsToAdd.forEach((d: IAidInfo) => {
+-                    videoInfo.aidInfo(d);
+-                });
+-                
+-                // 保存最后一项的 id 用于下一页请求（游标分页）
++
++                for (let i = 0; i < itemsToAdd.length; i++) {
++                    videoInfo.aidInfo(itemsToAdd[i]);
++                }
++
+                 lastItemId = data.data.media_list[data.data.media_list.length - 1].id;
+-                
+-                // 使用 API 返回的 has_more 字段判断是否有下一页
+                 hasMore = data.data?.has_more === true;
+                 pn++;
+             } else {
+@@ -428,12 +307,10 @@ export class PageList extends Page {
+         toview.stat.share = 0;
+         toview.stat.view = 0;
+ 
+-        // 播单标题
+         (<any>toview).name = this.isMl
+             ? '收藏夹播放列表'
+             : (firstItem?.upper?.name ? `${firstItem.upper.name} 的投稿` : '播放列表');
+ 
+-        // 将 IAidInfo 转为旧版 toview.list 条目格式
+         toview.list = <any>mediaList.map((item: IAidInfo) => {
+             const pages = (item.pages || []).map(p => ({
+                 cid: p.id,
+@@ -494,7 +371,6 @@ export class PageList extends Page {
+ 
+     /**
+      * 构建列表格式的URL并修改地址栏
+-     * 格式：
+      * - 收藏夹：/list/ml{id}?oid={aid}
+      * - UP主投稿：/list/{uid}?oid={aid}
+      * - UP主播放列表：/list/{uid}?sid={sid}&oid={aid}
+@@ -503,504 +379,30 @@ export class PageList extends Page {
+         if (!this.isFromList || !aid) return;
+ 
+         let baseUrl: string;
+-        let params: Record<string, string | number> = { oid: aid };
++        const params: Record<string, string | number> = { oid: aid };
+ 
+         if (this.isMl) {
+-            // 收藏夹：/list/ml{id}
+             baseUrl = `/list/ml${this.listId}`;
+         } else if (this.listType === 5 && this.seriesId) {
+-            // UP主series/合集：/list/{uid}?sid={sid}&oid={aid}
+             baseUrl = `/list/${this.upUid}`;
+             params.sid = this.seriesId;
+         } else {
+-            // UP主投稿：/list/{uid}
+             baseUrl = `/list/${this.upUid || this.listId}`;
+         }
+ 
+-        // 保留 p 参数（分P信息）
+         if (this.route.p && this.route.p !== '1') {
+             params.p = this.route.p;
+         }
+ 
+-        const newUrl = objUrl(baseUrl, params);
+-        history.replaceState(history.state, '', newUrl);
+-    }
+-
+-    /** 播单内切换视频回调（由播放器播单面板触发） */
+-    protected callAppointPart = (p: number, state: Record<'aid' | 'cid', number>) => {
+-        if (this.destroy) return Reflect.deleteProperty(window, 'callAppointPart');
+-        this.aid = state.aid;
+-
+-        const vue = document.querySelector<any>("#app")?.__vue__;
+-        if (vue) {
+-            const targetP = Number(p) || 1;
+-            const sameAid = Number(vue.$store.state.aid) === Number(state.aid);
+-            vue.setP(targetP);
+-            if (sameAid) {
+-                if (this.isFromList) {
+-                    this.route.p = targetP > 1 ? String(targetP) : '1';
+-                    this.updateListUrl(state.aid);
+-                } else {
+-                    const pParam = targetP > 1 ? `/?p=${targetP}` : '';
+-                    const targetUrl = `/video/av${state.aid}${pParam}`;
+-                    const curUrl = location.pathname + location.search;
+-                    if (targetP === 1 && curUrl === `/video/av${state.aid}/?p=1`) {
+-                        history.replaceState(history.state, '', targetUrl);
+-                    } else if (curUrl !== targetUrl && curUrl !== `/video/av${state.aid}/${pParam ? `?p=${targetP}` : ''}`) {
+-                        history.pushState(history.state, '', targetUrl);
+-                    }
+-                }
+-                return;
+-            }
+-            // 通过修改Vue组件的aid来刷新评论和标签
+-            vue.$store.state.aid = state.aid;
+-
+-            // 获取新视频的详情并更新页面各个组件
+-            apiViewDetail(state.aid)
+-                .then(d => {
+-                    // 简介、标题、视频统计
+-                    vue.setVideoData(d.View);
+-                    vue.pages = d.View.pages || [];
+-                    vue.setP(targetP);
+-                    // 下方视频推荐
+-                    document.querySelector<any>('#recommend_report')?.__vue__?.init(d.Related);
+-                    // 标签
+-                    try {
+-                        document.querySelector<any>('#v_tag').__vue__.$data.tags = d.Tags;
+-                    } catch { }
+-                    // 记录视频数据
+-                    videoInfo.aidDatail(d.View);
+-                    this.syncDocumentTitle(d.View?.title);
+-                    // 更新UP主信息
+-                    if (user.userStatus?.staff && d.View.staff) {
+-                        this.updateStaff(d.View.staff as unknown as IStaf[]);
+-                    } else {
+-                        const newMid = d.Card.card?.mid;
+-                        if (newMid) {
+-                            vue.mid = String(newMid);
+-                        }
+-                        vue.$store.commit('setUpData', { ...d.Card.card, archiveCount: d.Card.archive_count });
+-                        // 刷新充电按钮状态（异步，等回调完成后再强制更新UI）
+-                        vue.getElecState();
+-                        // 合作UP切单UP
+-                        if (this._isStaffMode) {
+-                            this._switchToSingleUp(d.Card?.card);
+-                        }
+-                        vue.$nextTick(() => vue.$forceUpdate());
+-                    }
+-                })
+-                .catch(e => {
+-                    toast.error('更新视频信息失败', e)();
+-                })
+-                .finally(() => {
+-                    if (this.isFromList) {
+-                        // 保存当前分P到route，供updateListUrl使用
+-                        this.route.p = targetP > 1 ? String(targetP) : '1';
+-                        // 来自列表页面：修改为列表格式的URL，保留当前分P
+-                        this.updateListUrl(state.aid);
+-                    } else {
+-                        // 普通播放：使用标准AV页URL
+-                        const pParam = targetP > 1 ? `/?p=${targetP}` : '';
+-                        history.pushState(history.state, '', `/video/av${state.aid}${pParam}`);
+-                    }
+-                });
+-        }
+-    }
+-
+-    /** 合作UP切单UP主 */
+-    protected _switchToSingleUp(up: any) {
+-        const upinfo = document.querySelector<HTMLDivElement>('#v_upinfo');
+-        const staffContainer = document.querySelector<HTMLElement>('#v_upinfo_staff');
+-
+-        this._isStaffMode = false;
+-
+-        if (staffContainer) {
+-            staffContainer.style.display = 'none';
+-        }
+-
+-        if (upinfo) {
+-            upinfo.style.display = '';
+-        }
+-    }
+-
+-    /** 合作UP主卡片 */
+-    protected updateStaff(staff: IStaf[]) {
+-        const upinfo = document.querySelector<HTMLDivElement>('#v_upinfo');
+-        if (!upinfo) return;
+-        this._isStaffMode = true;
+-        // 隐藏原始 UpInfo Vue 组件（实例保留）
+-        upinfo.style.display = 'none';
+-        // 创建或显示合作UP卡片容器
+-        let container = document.querySelector<HTMLElement>('#v_upinfo_staff');
+-        if (!container) {
+-            container = document.createElement('div');
+-            container.id = 'v_upinfo_staff';
+-            container.className = 'up-info-m report-wrap-module report-scroll-module';
+-            upinfo.parentNode?.insertBefore(container, upinfo.nextSibling);
+-            addCss(cssUplist, "up-list");
+-        }
+-
+-        let html = '<span class="title">UP主列表</span><div class="up-card-box">';
+-        html = staff.reduce((s, d) => {
+-            return s + `<div class="up-card">
+-                <a href="//space.bilibili.com/${d.mid}" data-usercard-mid="${d.mid}" target="_blank" class="avatar">
+-                <img src="${d.face}@48w_48h.webp" /><!---->
+-                <span class="info-tag">${d.title}</span><!----></a>
+-                <div class="avatar">
+-                <a href="//space.bilibili.com/${d.mid}" data-usercard-mid="${d.mid}" target="_blank" class="${(d.vip && d.vip.status) ? 'name-text is-vip' : 'name-text'}">${d.name}</a>
+-                </div></div>`;
+-        }, html) + `</div>`;
+-        container.innerHTML = html;
+-        container.style.display = '';
+-
+-        const box = container.querySelector<HTMLElement>('.up-card-box');
+-        box && new Scrollbar(box, true, false);
++        history.replaceState(history.state, '', objUrl(baseUrl, params));
+     }
+ 
+-    /** 单UP主模式 */
+-    protected updateUpInfo(card: any, view?: any) {
+-        if (!card?.card) return;
+-
+-        const upinfo = document.querySelector<HTMLDivElement>('#v_upinfo');
+-        if (!upinfo) return;
+-
+-        // 合作UP主切单UP
+-        if (this._isStaffMode) {
+-            this._switchToSingleUp(card.card);
+-            this._isStaffMode = false;
++    protected updatePartUrl(aid: number, targetP: number, sameAid: boolean) {
++        if (this.isFromList) {
++            this.route.p = targetP > 1 ? String(targetP) : '1';
++            this.updateListUrl(aid);
++            return;
+         }
+-
+-        // 面包屑UP主链接更新
+-        try {
+-            const crumbEl = document.querySelector<HTMLAnchorElement>('.crumb .a-crumbs a[href*="space.bilibili.com"], .video-info-m .a-crumbs a[href*="space.bilibili.com"]');
+-            if (crumbEl && card.card.mid) {
+-                crumbEl.href = `//space.bilibili.com/${card.card.mid}`;
+-                crumbEl.textContent = card.card.name;
+-            }
+-        } catch { }
+-    }
+-
+-    // ===================================================================
+-    //  AV页基础功能（复制自 PageAV，保证旧版视频页正常工作）
+-    // ===================================================================
+-
+-    /**
+-     * 暴露UI组件
+-     * 717 -> video.b1b7706abd590dd295794f540f7669a5d8d978b3.js
+-     */
+-    protected biliUIcomponents() {
+-        webpackHook(717, 274, (code: string) => code
+-            .replace("this.getAdData()", "this.getAdData")
+-            .replace('ut.MenuConfig[e].name', 'ut.MenuConfig[e].name,url:ut.MenuConfig[e].url,subUrl: ut.MenuConfig[e].sub[a].url')
+-            .replace('t.pages.length>1&&t.setP(1)', 't.pages.length>1&&t.setP(Number(t.$route.query.p||1))')
+-            .replace('asyncData:function(t,e){var i=t.dispatch,a=(t.state,t.commit);', 'asyncData:function(t,e){if(t&&t.store)return{then:function(t){return t(),{catch:function(){}}}};var i=t.dispatch,a=(t.state,t.commit);')
+-        );
+-        webpackHook(717, 277, (code: string) => code
+-            .replace('watch:{p:function(t){', 'watch:{pages:function(){this.pages.forEach(function(t,e){return t.index=e}),this.col=this.calcCol(),this.needSpread?this.showingPages=this.calcShowingPageByP(this.p):this.showingPages=this.pages},$route:function(){this.setP(Number(this.$route.query.p||this.oldRoute()||1))},p:function(t){')
+-            .replace('p:function(){return Number(this.$route.query.p||this.oldRoute()||1)}', 'p:function(){return Number(this.$store.state.p||this.$route.query.p||this.oldRoute()||1)}')
+-            .replace('this.calcWidth(this.pages[this.p-1])', 'this.calcWidth(this.pages[this.p-1]||this.pages[0]||{index:0,part:""})')
+-            .replace('changeVideo:function(t){', 'changeVideo:function(t){if(this._isDestroyed||!this.pages||!this.pages[t])return;')
+-            .replace('window.GrayManager&&window.GrayManager.reload(e)', '(window.player&&window.player.directiveDispatcher&&window.player.getPlaylist&&window.player.getPlaylist()?window.player.directiveDispatcher({_id:1,_origin:"webpage",_directive:232004,data:{aid:Number(this.pages[t].aid||this.aid),cid:Number(this.pages[t].cid)}}):window.GrayManager&&window.GrayManager.reload(e))')
+-        );
+-    }
+-
+-    /** 修复分区列表 */
+-    protected crumbFirstLink() {
+-        webpackHook(717, 271, (code: string) => code
+-            .replace(/breadCrumbFirstLink:[\S\s]+?breadCrumbSecondName:/, 'breadCrumbFirstLink:function() {return this.breadcrumb.url},breadCrumbSecondName:')
+-            .replace(/breadCrumbSecondLink:[\S\s]+?coined:/, 'breadCrumbSecondLink:function() {return this.breadcrumb.subUrl},coined:')
+-        );
+-    }
+-
+-    /** 修复收藏夹弹窗bug */
+-    protected favCode() {
+-        webpackHook(717, 251, (code: string) => code.replace("e[0].code", "e.code").replace("i[0].code", "i.code"));
+-    }
+-
+-    /** 修复视频标签链接 */
+-    protected tagTopic() {
+-        webpackHook(717, 660, code => code.replace('tag/"+t.info.tag_id+"/?pagetype=videopage', 'topic/"+t.info.tag_id+"/?pagetype=videopage'));
+-    }
+-
+-    /** 修复视频分区 */
+-    protected menuConfig() {
+-        webpackHook(717, 100, code => code.replace(/MenuConfig[\S\s]+?LiveMenuConfig/, `MenuConfig=${menuConfig},e.LiveMenuConfig`));
+-    }
+-
+-    /** 移除上古顶栏 */
+-    protected ancientHeader() {
+-        webpackHook(717, 609, () => `()=>{}`);
+-    }
+-
+-    /** 修复超链接跳转 */
+-    protected hyperLink() {
+-        webpackHook(717, 2, code => code.replace("av$1</a>')", `av$1</a>').replace(/(?!<a[^>]*>)cv([0-9]+)(?![^<]*<\\/a>)/ig, '<a href="//www.bilibili.com/read/cv$1/" target="_blank" data-view="$1">cv$1</a>').replace(/(?!<a[^>]*>)(bv1)(\\w{9})(?![^<]*<\\/a>)/ig, '<a href="//www.bilibili.com/video/bv1$2/" target="_blank">$1$2</a>')`).replace("http://acg.tv/sm", "https://www.nicovideo.jp/watch/sm"));
+-    }
+-
+-    /** 添加播放器启动代码 */
+-    protected embedPlayer() {
+-        webpackHook(717, 286, code => code.replace('e("setVideoData",t)', `e("setVideoData",t);$("#bofqi").attr("id","__bofqi").html('<div class="bili-wrapper" id="bofqi"><div id="player_placeholder"></div></div>');try{if(typeof t.embedPlayer==='string'){new Function('EmbedPlayer',t.embedPlayer)(window.EmbedPlayer)}else if(window.EmbedPlayer){window.EmbedPlayer('player','','aid='+(t.aid||'')+'&cid='+(t.cid||(t.pages&&t.pages[0]&&t.pages[0].cid)||''))}}catch(e){console.error(e)}`));
+-    }
+-
+-    /** 跳过充电鸣谢 */
+-    protected elecShow() {
+-        if (user.userStatus!.elecShow) {
+-            jsonpHook("api.bilibili.com/x/web-interface/elec/show", undefined, res => {
+-                try {
+-                    res.data.av_list = [];
+-                } catch { }
+-                return res;
+-            }, false)
+-        } else {
+-            jsonpHook.async("api.bilibili.com/x/web-interface/elec/show", undefined, async () => { return { code: -404 } }, false)
+-        }
+-    }
+-
+-    /** 构建 Detail 响应结构 */
+-    protected buildDetailFromState(state: any) {
+-        const view = { ...state.videoData };
+-        if (!view.pages || !view.pages.length) {
+-            view.pages = [{ cid: view.cid || state.cid, page: 1, from: 'vupload', part: view.title, duration: view.duration || 0 }];
+-        }
+-        if (view.stat) {
+-            view.stat = { ...view.stat };
+-        }
+-        const upData = state.upData ? { ...state.upData } : (view.owner ? { mid: view.owner.mid, name: view.owner.name, face: view.owner.face } : {});
+-        upData.vip = upData.vip || { vipStatus: 0, vipType: 0 };
+-        upData.official_verify = upData.official_verify || { type: -1, desc: '' };
+-        upData.pendant = upData.pendant || { image: '' };
+-        upData.nameplate = upData.nameplate || { image: '' };
+-        upData.level_info = upData.level_info || { current_level: 0 };
+-        upData.fans = upData.fans || 0;
+-        upData.archiveCount = upData.archiveCount || 0;
+-        upData.sign = upData.sign || '';
+-        return {
+-            code: 0,
+-            message: "0",
+-            ttl: 1,
+-            data: {
+-                View: view,
+-                Card: {
+-                    card: upData,
+-                    archive_count: upData.archiveCount || (state.upData && state.upData.archiveCount) || 0
+-                },
+-                Tags: (state.tags || []).map((t: any) => typeof t === 'string' ? { tag_name: t } : t),
+-                Related: state.related || [],
+-                Reply: { page: {}, replies: [] }
+-            }
+-        };
+-    }
+-
+-    /** 同步视频页标签标题，并在挂载后做一次兜底校正（兼容后台标签页与延迟注入时序） */
+-    protected syncDocumentTitle(rawTitle?: string) {
+-        if (this.destroy) return;
+-        const cleanTitle = typeof rawTitle === 'string' ? rawTitle.trim() : '';
+-        if (!cleanTitle) return;
+-        const fullTitle = `${cleanTitle}_哔哩哔哩 (゜-゜)つロ 干杯~-bilibili`;
+-        const token = ++this.titleSyncToken;
+-        document.title = fullTitle;
+-        const ensureTitle = () => {
+-            if (this.destroy || token !== this.titleSyncToken) return;
+-            const cur = document.title.trim();
+-            if (!cur || cur === '哔哩哔哩 (゜-゜)つロ 干杯~-bilibili' || cur.includes('视频去哪了呢')) {
+-                document.title = fullTitle;
+-            }
+-            const vue = document.querySelector<any>('#app')?.__vue__;
+-            if (vue && vue.videoData?.title && typeof vue.$meta === 'function' && document.querySelectorAll('[data-vue-meta]').length === 0) {
+-                try {
+-                    vue.$meta().refresh();
+-                } catch (e) { }
+-                if (!document.title.trim()) {
+-                    document.title = fullTitle;
+-                }
+-            }
+-        };
+-        setTimeout(ensureTitle, 200);
+-        setTimeout(ensureTitle, 1000);
+-    }
+-
+-    /** 处理视频详情数据（注册 stat、staff、推荐相关 hook，不触发 ugcSection） */
+-    protected handleDetailData(res: any) {
+-        if (res && res.data) {
+-            if (res.data.View) {
+-                this.syncDocumentTitle(res.data.View.title);
+-                const stat = res.data.View.stat || {};
+-                const response = `{ "code": 0, "message": "0", "ttl": 1, "data": ${JSON.stringify(stat)} }`;
+-                xhrHook.async('/x/web-interface/archive/stat?', undefined, async () => {
+-                    return { response, responseText: response, responseType: 'json' };
+-                });
+-                Promise.resolve().then(() => {
+-                    user.userStatus!.staff && res.data.View.staff && this.staff(res.data.View.staff);
+-                });
+-                // 不触发 ugcSection —— 列表播放由 initList 管理
+-                // 记录视频数据
+-                videoInfo.aidDatail(res.data.View);
+-            }
+-            if (res.data.Related) {
+-                const response = JSON.stringify(res.data.Related.map((d: any) => {
+-                    return [d.pic, d.aid, d.title, d.stat ? d.stat.view : '', d.stat ? d.stat.danmaku : '', , d.stat ? d.stat.favorite : ''];
+-                }));
+-                xhrHook.async('comment.bilibili.com/playtag', undefined, async () => {
+-                    return { response, responseText: response, responseType: 'json' };
+-                }, false);
+-            }
+-        }
+-    }
+-
+-    /**
+-     * 检查页面是否失效及bangumi跳转
+-     * 拦截 view/detail jsonp 请求
+-     */
+-    protected aidLostCheck() {
+-        jsonpHook.async("api.bilibili.com/x/web-interface/view/detail", undefined, async (r: string) => {
+-            const obj = urlObj(r);
+-            if (obj?.aid) {
+-                this.aid = <number>obj.aid;
+-            }
+-            const matchAid = (st: any) => {
+-                if (!st || !st.videoData || !st.videoData.cid || !Array.isArray(st.videoData.pages) || !st.videoData.pages.length) return false;
+-                if (st.aid == this.aid || st.videoData?.aid == this.aid) return true;
+-                if (this.aid && (String(st.aid) === String(this.aid) || String(st.videoData?.aid) === String(this.aid))) return true;
+-                return false;
+-            };
+-            if (!this.rawInitialState || !matchAid(this.rawInitialState)) {
+-                const st = getInitialVideoState();
+-                if (matchAid(st)) {
+-                    this.rawInitialState = st;
+-                }
+-            }
+-            if (this.rawInitialState && matchAid(this.rawInitialState)) {
+-                const detail = this.buildDetailFromState(this.rawInitialState);
+-                this.handleDetailData(detail);
+-                return detail;
+-            }
+-            try {
+-                const pending = this.detailPromise;
+-                this.detailPromise = undefined;
+-                const data = await (pending || apiViewDetail(this.aid));
+-                const detail = { code: 0, message: "0", ttl: 1, data };
+-                this.handleDetailData(detail);
+-                return detail;
+-            } catch (e) {
+-                return this.getVideoInfo();
+-            }
+-        }, false);
+-    }
+-
+-    /** 通过其他接口获取aid数据（视频失效时的兜底） */
+-    protected async getVideoInfo() {
+-        const msg = toast.list(`av${this.aid}可能无效，尝试其他接口 >>>`);
+-        try {
+-            const card = await apiArticleCards({ av: this.aid });
+-            if (card[`av${this.aid}`]) {
+-                if (card[`av${this.aid}`].redirect_url) {
+-                    msg.push(`> bangumi重定向：${card[`av${this.aid}`].redirect_url}`);
+-                    msg.type = 'warning';
+-                    setTimeout(() => {
+-                        urlCleaner.updateLocation(card[`av${this.aid}`].redirect_url!);
+-                        new PageBangumi();
+-                        BLOD.flushToast();
+-                        this.destroy = true;
+-                        msg.delay = 4;
+-                    }, 100);
+-                    return new ApiViewDetail();
+-                }
+-            }
+-            const view = await new apiBiliplusView(this.aid).toDetail();
+-            if (view?.data.View.season) {
+-                msg.push(`> bangumi重定向：${(<any>view).data.View.season.ogv_play_url}`);
+-                msg.type = 'warning';
+-                view.data.View.season = undefined;
+-                setTimeout(() => {
+-                    urlCleaner.updateLocation(card[`av${this.aid}`].redirect_url!);
+-                    new PageBangumi();
+-                    BLOD.flushToast();
+-                    this.destroy = true;
+-                    msg.delay = 4;
+-                }, 100);
+-                return new ApiViewDetail();
+-            }
+-            setTimeout(() => {
+-                videoInfo.aidDatail(view.data.View);
+-                this.syncDocumentTitle(view.data.View?.title);
+-                msg.push('> 获取缓存数据成功！但这可能是个失效视频！');
+-                msg.type = 'success';
+-                msg.delay = 4;
+-            }, 100);
+-            return view;
+-        } catch (e) {
+-            msg.push('> 获取数据出错！', <any>e);
+-            msg.type = 'error';
+-            msg.delay = 4;
+-            throw e;
+-        }
+-    }
+-
+-    /** 合作UP主列表 */
+-    protected staff(staff: IStaf[]) {
+-        const upinfo = document.querySelector<HTMLDivElement>('#v_upinfo');
+-        if (!upinfo) return;
+-
+-        this._isStaffMode = true;
+-
+-        // 隐藏原始 UpInfo Vue 组件
+-        upinfo.style.display = 'none';
+-
+-        // 创建或显示合作UP卡片容器
+-        let container = document.querySelector<HTMLElement>('#v_upinfo_staff');
+-        if (!container) {
+-            container = document.createElement('div');
+-            container.id = 'v_upinfo_staff';
+-            container.className = 'up-info-m report-wrap-module report-scroll-module';
+-            upinfo.parentNode?.insertBefore(container, upinfo.nextSibling);
+-            addCss(cssUplist, "up-list");
+-        }
+-
+-        let fl = '<span class="title">UP主列表</span><div class="up-card-box">';
+-        fl = staff.reduce((s, d) => {
+-            s = s + `<div class="up-card">
+-                <a href="//space.bilibili.com/${d.mid}" data-usercard-mid="${d.mid}" target="_blank" class="avatar">
+-                <img src="${d.face}@48w_48h.webp" /><!---->
+-                <span class="info-tag">${d.title}</span><!----></a>
+-                <div class="avatar">
+-                <a href="//space.bilibili.com/${d.mid}" data-usercard-mid="${d.mid}" target="_blank" class="${(d.vip && d.vip.status) ? 'name-text is-vip' : 'name-text'}">${d.name}</a>
+-                </div></div>`
+-            return s;
+-        }, fl) + `</div>`;
+-        container.innerHTML = fl;
+-        container.style.display = '';
+-
+-        const box = container.querySelector<HTMLElement>('.up-card-box');
+-        box && new Scrollbar(box, true, false);
+-    }
+-
+-    /** 点赞功能 */
+-    protected enLike() {
+-        if (user.userStatus!.like) {
+-            poll(() => document.querySelector<HTMLSpanElement>('#viewbox_report > div.number > span.u.coin'), d => {
+-                if (this.destroy) return this.like.remove();
+-                d.parentElement?.insertBefore(this.like, d);
+-                addCss('.video-info-m .number .ulike {margin-left: 15px;margin-right: 5px;}', 'ulike-list');
+-            });
+-            const destroy = videoInfo.bindChange(v => {
+-                if (this.destroy) {
+-                    destroy();
+-                    return this.like.remove();
+-                }
+-                this.like.likes = v.stat?.like!;
+-                this.like.init();
+-            })
+-        }
+-    }
+-
+-    /** 经验值接口 */
+-    protected exp() {
+-        xhrHook.async('plus/account/exp.php', undefined, async () => {
+-            const res = await fetch('https://api.bilibili.com/x/web-interface/coin/today/exp', { credentials: 'include' });
+-            const json = await res.json();
+-            json.number = json.data;
+-            const response = JSON.stringify(json)
+-            return { response, responseText: response, responseType: 'json' }
+-        })
++        super.updatePartUrl(aid, targetP, sameAid);
+     }
+ }
+diff --git a/src/page/page.ts b/src/page/page.ts
+index 56510b1b..91719812 100644
+--- a/src/page/page.ts
++++ b/src/page/page.ts
+@@ -1,10 +1,17 @@
+-import { toast } from "../core/toast";
+ import { blockScripts } from "../utils/hook/node";
+-import { webpackBlock } from "../utils/hook/webpack";
+-import { poll } from "../utils/poll";
++import { isScriptBlockedByPatterns, webpackBlock } from "../utils/hook/webpack";
+ import { VdomTool } from "../utils/vdomtool";
+ import { Header } from "./header";
+ 
++const NOOP_META_API = {
++    refresh: () => ({}),
++    inject: () => ({}),
++    pause: () => { },
++    resume: () => { },
++};
++const noopMeta = () => NOOP_META_API;
++const noopMount = function (this: any) { return this; };
++
+ /** 重写页面基类 */
+ export abstract class Page {
+     /** 页面框架vdom */
+@@ -70,14 +77,10 @@ export abstract class Page {
+     /** 解除新版 Vue 实例树上的 vue-meta，防止 $destroy() 后触发 50ms 定时器清空 document.title 与 [data-vue-meta] */
+     protected disarmModernVueMeta(root: any) {
+         if (!root) return;
+-        const noopMeta = () => ({
+-            refresh: () => ({}),
+-            inject: () => ({}),
+-            pause: () => { },
+-            resume: () => { },
+-        });
++        const disarmedProtos = new Set<object>();
+         const disarmPrototype = (proto: any) => {
+-            if (!proto) return;
++            if (!proto || typeof proto !== 'object' || disarmedProtos.has(proto)) return;
++            disarmedProtos.add(proto);
+             try {
+                 if ('$meta' in proto) {
+                     Object.defineProperty(proto, '$meta', {
+@@ -94,13 +97,9 @@ export abstract class Page {
+             const node = stack.pop();
+             if (!node || typeof node !== 'object' || visited.has(node)) continue;
+             visited.add(node);
++            try { node._hasMetaInfo = false; } catch (e) { }
+             try {
+-                node._hasMetaInfo = false;
+-            } catch (e) { }
+-            try {
+-                if ('_vueMeta' in node) {
+-                    node._vueMeta = null;
+-                }
++                if ('_vueMeta' in node) node._vueMeta = null;
+             } catch (e) { }
+             try {
+                 Object.defineProperty(node, '$meta', {
+@@ -113,13 +112,15 @@ export abstract class Page {
+                 let proto = Object.getPrototypeOf(node);
+                 let depth = 0;
+                 while (proto && proto !== Object.prototype && depth++ < 6) {
++                    if (disarmedProtos.has(proto)) break;
+                     disarmPrototype(proto);
+                     proto = Object.getPrototypeOf(proto);
+                 }
+                 disarmPrototype(node.constructor?.prototype);
+             } catch (e) { }
+             if (Array.isArray(node.$children)) {
+-                for (const child of node.$children) {
++                for (let i = 0; i < node.$children.length; i++) {
++                    const child = node.$children[i];
+                     if (child && !visited.has(child)) {
+                         stack.push(child);
+                     }
+@@ -131,20 +132,14 @@ export abstract class Page {
+     protected disarmVueConstructor(ctor: any) {
+         const proto = ctor?.prototype;
+         if (!proto) return;
+-        const noopMeta = () => ({
+-            refresh: () => ({}),
+-            inject: () => ({}),
+-            pause: () => { },
+-            resume: () => { },
+-        });
+         try {
+             Object.defineProperty(proto, '$mount', {
+                 configurable: true,
+                 writable: true,
+-                value: function () { return this; },
++                value: noopMount,
+             });
+         } catch (e) {
+-            try { proto.$mount = function () { return this; }; } catch { }
++            try { proto.$mount = noopMount; } catch { }
+         }
+         try {
+             if ('$meta' in proto) {
+@@ -159,7 +154,6 @@ export abstract class Page {
+     /** 解除新版 Vue 实例及原型链上的 $mount，防止未暴露 window.Vue 的新版包在 asyncData 结束后挂载覆写旧版 #app */
+     protected disarmModernVueMount(root: any) {
+         if (!root || typeof root !== 'object') return;
+-        const noopMount = function (this: any) { return this; };
+         try {
+             Object.defineProperty(root, '$mount', {
+                 configurable: true,
+@@ -236,29 +230,12 @@ export abstract class Page {
+     protected guardModernVue(patterns: readonly RegExp[]) {
+         const win = <any>window;
+         let value = win.Vue;
+-        const isBlockedCaller = () => {
+-            const cs = document.currentScript as any;
+-            if (cs?.__BLOD_NEUTRALIZED__) return true;
+-            const src = cs?.__BLOD_ORIGINAL_SRC__
+-                || (cs instanceof HTMLScriptElement ? cs.src : '')
+-                || '';
+-            if (src) {
+-                return patterns.some(p => p.test(src));
+-            }
+-            try {
+-                const stack = new Error().stack || '';
+-                if (stack && patterns.some(p => p.test(stack))) {
+-                    return true;
+-                }
+-            } catch { }
+-            return false;
+-        };
+         try {
+             Object.defineProperty(window, 'Vue', {
+                 configurable: true,
+                 get: () => value,
+                 set: (next: any) => {
+-                    if (isBlockedCaller()) {
++                    if (isScriptBlockedByPatterns(patterns)) {
+                         this.disarmVueConstructor(next);
+                         throw new Error('[Bilibili-Old] Blocked late modern Vue runtime');
+                     }
+@@ -287,48 +264,32 @@ export abstract class Page {
+     protected guardWebpackJsonp(patterns: readonly RegExp[]) {
+         const win = <any>window;
+         let value = win.webpackJsonp;
+-        const shouldBlock = () => {
+-            const currentScript = document.currentScript as any;
+-            if (currentScript?.__BLOD_NEUTRALIZED__) return true;
+-            const src = currentScript?.__BLOD_ORIGINAL_SRC__
+-                || (currentScript instanceof HTMLScriptElement ? currentScript.src : '')
+-                || '';
+-            if (src) {
+-                return patterns.some(pattern => pattern.test(src));
+-            }
+-            try {
+-                const stack = new Error().stack || '';
+-                if (stack && patterns.some(pattern => pattern.test(stack))) {
+-                    return true;
+-                }
+-            } catch { }
+-            return false;
+-        };
+         const wrapPush = () => {
+             const target = value;
+             if (!target || typeof target.push !== 'function' || target.push.__BLOD_WEBPACK_GUARD__) return;
+             const originalPush = target.push;
+             const guardedPush = function (this: any, ...args: any[]) {
+-                return shouldBlock() ? this.length : originalPush.apply(this, args);
++                return isScriptBlockedByPatterns(patterns) ? this.length : originalPush.apply(this, args);
+             };
+             Object.defineProperty(guardedPush, '__BLOD_WEBPACK_GUARD__', { value: true });
+             target.push = guardedPush;
+         };
+         Reflect.defineProperty(window, 'webpackJsonp', {
+             configurable: true,
+-            get: () => value,
++            get: () => {
++                wrapPush();
++                return value;
++            },
+             set: next => {
+                 value = next;
+-                if (shouldBlock() && Array.isArray(value)) {
++                if (isScriptBlockedByPatterns(patterns) && Array.isArray(value)) {
+                     value.length = 0;
+                 }
+                 wrapPush();
+             }
+         });
+         wrapPush();
+-        const timer = setInterval(wrapPush, 50);
+         setTimeout(() => {
+-            clearInterval(timer);
+             try {
+                 const current = win.webpackJsonp;
+                 Reflect.deleteProperty(window, 'webpackJsonp');
+@@ -352,9 +313,14 @@ export abstract class Page {
+     protected loadedCallback() {
+         this.initilized = true;
+         this.vdom.scriptsReady.then(() => {
+-            poll(() => document.readyState === "complete", () => {
++            const dispatchLoad = () => {
+                 document.querySelector("#jvs-cert") || window.dispatchEvent(new ProgressEvent("load"));
+-            });
++            };
++            if (document.readyState === "complete") {
++                dispatchLoad();
++            } else {
++                window.addEventListener("load", () => setTimeout(dispatchLoad, 0), { once: true });
++            }
+         });
+     }
+ }
+diff --git a/src/utils/element.ts b/src/utils/element.ts
+index db663771..7d0f4324 100644
+--- a/src/utils/element.ts
++++ b/src/utils/element.ts
+@@ -11,7 +11,11 @@ import { poll } from "./poll";
+  */
+ export function addElement<T extends keyof HTMLElementTagNameMap>(tag: T, attribute?: Record<string, string>, parrent?: HTMLElement, innerHTML?: string, top?: boolean, replaced?: Element): HTMLElementTagNameMap[T] {
+     const element = document.createElement(tag);
+-    attribute && (Object.entries(attribute).forEach(d => element.setAttribute(d[0], d[1])));
++    if (attribute) {
++        for (const key in attribute) {
++            element.setAttribute(key, attribute[key]);
++        }
++    }
+     innerHTML && element.insertAdjacentHTML('beforeend', innerHTML);
+     replaced
+         ? replaced.replaceWith(element)
+@@ -32,10 +36,19 @@ export async function addCss(txt: string, id?: string, parrent?: Node) {
+         await new Promise(r => poll(() => document.body, r));
+     }
+     parrent = parrent || document.head;
++    if (id) {
++        const existing = (<HTMLElement>parrent).querySelector?.<HTMLStyleElement>(`#${id}`);
++        if (existing) {
++            if (existing.textContent !== txt) {
++                existing.textContent = txt;
++            }
++            return existing;
++        }
++    }
+     const style = document.createElement("style");
+     style.setAttribute("type", "text/css");
+-    id && !(<HTMLElement>parrent).querySelector(`#${id}`) && style.setAttribute("id", id);
+-    style.appendChild(document.createTextNode(txt));
++    id && style.setAttribute("id", id);
++    style.textContent = txt;
+     parrent.appendChild(style);
+     return style;
+ }
+@@ -54,11 +67,11 @@ export function loadScript(src: string, onload?: () => void) {
+             script.remove();
+             onload && onload();
+             r(true);
+-        });
++        }, { once: true });
+         script.addEventListener('error', () => {
+             script.remove();
+             j();
+-        });
++        }, { once: true });
+         (document.body || document.head || document.documentElement || document).appendChild(script);
+     });
+ }
+@@ -73,10 +86,10 @@ export function loadStyle(href: string) {
+         link.rel = 'stylesheet';
+         link.addEventListener("load", () => {
+             r(true);
+-        });
++        }, { once: true });
+         link.addEventListener('error', () => {
+             j();
+-        });
++        }, { once: true });
+         (document.head || document.documentElement || document).appendChild(link);
+     });
+ }
+diff --git a/src/utils/hook/node.ts b/src/utils/hook/node.ts
+index 8e7b5fb7..eb5b328e 100644
+--- a/src/utils/hook/node.ts
++++ b/src/utils/hook/node.ts
+@@ -3,7 +3,8 @@ import { objUrl, urlObj } from "../format/url";
+ 
+ const appendChild = Element.prototype.appendChild;
+ const insertBefore = Element.prototype.insertBefore;
+-const jsonp: [string[], Function][] = [];
++const jsonp = new Map<number, [string[], Function]>();
++let nextJsonpId = 1;
+ 
+ interface DeferredScriptRecord {
+     src: string;
+@@ -113,32 +114,50 @@ function checkScriptGate(node: any): boolean {
+ }
+ 
+ function checkJsonp(node: any) {
+-    if (checkScriptGate(node)) return;
+-    if (node && (node.nodeName === 'SCRIPT' || node.nodeName === 'script') && node.src) {
+-        jsonp.forEach(d => {
+-            d && d[0].every(k => node.src.includes(k)) && d[1].call(node);
+-        });
+-    }
++    if (!node || node.nodeType !== 1 || (node.nodeName !== 'SCRIPT' && node.nodeName !== 'script')) return;
++    if (scriptGateMode !== 'off' && checkScriptGate(node)) return;
++    if (!jsonp.size) return;
++    const src: string = node.src;
++    if (!src) return;
++    jsonp.forEach(d => {
++        const keys = d[0];
++        for (let i = 0; i < keys.length; i++) {
++            if (!src.includes(keys[i])) return;
++        }
++        d[1].call(node);
++    });
+ }
+ Element.prototype.appendChild = function <T extends Node>(newChild: T): T {
+-    checkJsonp(newChild);
++    if (scriptGateMode !== 'off' || jsonp.size) {
++        checkJsonp(newChild);
++    }
+     return <T>appendChild.call(this, newChild);
+ };
+ Element.prototype.insertBefore = function <T extends Node>(newChild: T, refChild: Node | null): T {
+-    checkJsonp(newChild);
++    if (scriptGateMode !== 'off' || jsonp.size) {
++        checkJsonp(newChild);
++    }
+     return <T>insertBefore.call(this, newChild, refChild);
+ };
+ const append = Element.prototype.append;
+ if (append) {
+     Element.prototype.append = function (...nodes: (Node | string)[]) {
+-        nodes.forEach(n => checkJsonp(n));
++        if (scriptGateMode !== 'off' || jsonp.size) {
++            for (let i = 0; i < nodes.length; i++) {
++                checkJsonp(nodes[i]);
++            }
++        }
+         return append.apply(this, nodes);
+     };
+ }
+ const prepend = Element.prototype.prepend;
+ if (prepend) {
+     Element.prototype.prepend = function (...nodes: (Node | string)[]) {
+-        nodes.forEach(n => checkJsonp(n));
++        if (scriptGateMode !== 'off' || jsonp.size) {
++            for (let i = 0; i < nodes.length; i++) {
++                checkJsonp(nodes[i]);
++            }
++        }
+         return prepend.apply(this, nodes);
+     };
+ }
+@@ -151,10 +170,10 @@ if (prepend) {
+  * @returns 取消拦截的方法
+  */
+ export function jsonpHook(url: string | string[], redirect?: (url: string) => string, modifyResponse?: (response: any, url: string, call: (res: any) => void) => any, once = true) {
+-    let id: number;
++    const id = nextJsonpId++;
+     const one = Array.isArray(url) ? url : [url];
+     const two = function (this: HTMLScriptElement) {
+-        once && id && delete jsonp[id - 1];
++        once && jsonp.delete(id);
+         if (redirect) try { this.src = redirect(this.src) || this.src } catch (e) { debug.error("redirect of jsonphook", one, e) }
+         if (modifyResponse) {
+             const obj = urlObj(this.src);
+@@ -171,7 +190,7 @@ export function jsonpHook(url: string | string[], redirect?: (url: string) => st
+             }
+         }
+     };
+-    id = jsonp.push([one, two]);
++    jsonp.set(id, [one, two]);
+     return () => { removeJsonphook(id) };
+ }
+ /**
+@@ -183,11 +202,11 @@ export function jsonpHook(url: string | string[], redirect?: (url: string) => st
+  * @returns 取消拦截的方法
+  */
+ jsonpHook.async = (url: string | string[], condition?: (url: string) => boolean, modifyResponse?: (url: string) => Promise<any>, once = true) => {
+-    let id: number;
++    const id = nextJsonpId++;
+     const one = Array.isArray(url) ? url : [url];
+     const two = function (this: HTMLScriptElement) {
+         try {
+-            once && id && delete jsonp[id - 1];
++            once && jsonp.delete(id);
+             if (!condition || condition(this.src)) {
+                 const src = this.src;
+                 const obj = urlObj(src);
+@@ -210,7 +229,7 @@ jsonpHook.async = (url: string | string[], condition?: (url: string) => boolean,
+             }
+         } catch (e) { debug.error("jsonphook", one, e) }
+     }
+-    id = jsonp.push([one, two]);
++    jsonp.set(id, [one, two]);
+     return () => { removeJsonphook(id) };
+ }
+ /**
+@@ -218,6 +237,7 @@ jsonpHook.async = (url: string | string[], condition?: (url: string) => boolean,
+  * @param url 要禁止运行的脚本src匹配关键词或词组，词组间是并的关系，即必须同时满足才会触发拦截回调。
+  */
+ jsonpHook.scriptBlock = (url: string | string[]) => {
++    const id = nextJsonpId++;
+     const one = Array.isArray(url) ? url : [url];
+     const two = function (this: HTMLScriptElement) {
+         try {
+@@ -229,7 +249,7 @@ jsonpHook.scriptBlock = (url: string | string[]) => {
+             }, 100);
+         } catch (e) { debug.error("脚本拦截失败！", one, e) }
+     }
+-    jsonp.push([one, two]);
++    jsonp.set(id, [one, two]);
+ }
+ /**
+  * 注册拦截脚本注入，本方法只能拦截通过`appendChild`等方法传入页面的脚本。  
+@@ -240,7 +260,7 @@ jsonpHook.scriptBlock = (url: string | string[]) => {
+  * @returns 取消拦截的方法
+  */
+ jsonpHook.scriptIntercept = (url: string | string[], redirect?: (url: string) => string, text?: (url: string) => string) => {
+-    let id: number;
++    const id = nextJsonpId++;
+     const one = Array.isArray(url) ? url : [url];
+     const two = function (this: HTMLScriptElement) {
+         try {
+@@ -256,7 +276,7 @@ jsonpHook.scriptIntercept = (url: string | string[], redirect?: (url: string) =>
+             }
+         } catch (e) { debug.error("scriptIntercept", one, e) }
+     }
+-    id = jsonp.push([one, two]);
++    jsonp.set(id, [one, two]);
+     return () => { removeJsonphook(id) };
+ }
+ /**
+@@ -264,7 +284,7 @@ jsonpHook.scriptIntercept = (url: string | string[], redirect?: (url: string) =>
+  * @param id 要取消注册的id，该值为注册时返回值，一个id只允许使用一次！
+  */
+ function removeJsonphook(id: number) {
+-    id >= 0 && delete jsonp[id - 1];
++    jsonp.delete(id);
+ }
+ 
+ /**
+@@ -274,11 +294,10 @@ function removeJsonphook(id: number) {
+  * @returns 取消拦截的方法
+  */
+ jsonpHook.xhr = (url: string | string[]) => {
+-    let id: number;
++    const id = nextJsonpId++;
+     const one = Array.isArray(url) ? url : [url];
+     const two = function (this: HTMLScriptElement) {
+         try {
+-            // "https://s.search.bilibili.com/main/suggest?jsoncallback=jqueryCallback_bili_6048207588082448&func=suggest&suggest_type=accurate&sub_type=tag&main_ver=v1&highlight=&userid=49811844&bangumi_acc_num=1&special_acc_num=1&topic_acc_num=1&upuser_acc_num=3&tag_num=10&special_num=10&bangumi_num=10&upuser_num=3&term=&rnd=0.19763260300544117&_=1699787584468"
+             const obj = urlObj(this.src);
+             if (obj) {
+                 const callback: any = obj.callback || obj.jsoncallback;
+@@ -299,6 +318,6 @@ jsonpHook.xhr = (url: string | string[]) => {
+             }
+         } catch (e) { debug.error("jsonphook", one, e) }
+     }
+-    id = jsonp.push([one, two]);
++    jsonp.set(id, [one, two]);
+     return () => { removeJsonphook(id) };
+ }
+\ No newline at end of file
+diff --git a/src/utils/hook/webpack.ts b/src/utils/hook/webpack.ts
+index 60759b2e..897e19ed 100644
+--- a/src/utils/hook/webpack.ts
++++ b/src/utils/hook/webpack.ts
+@@ -1,30 +1,60 @@
+ const arr: Record<number, ((code: string) => typeof code)[]>[] = [];
+ const param: [string, string, string][] = [];
+ const blockedPatterns: RegExp[] = [];
++const noop = () => { };
+ let length: number;
++
++/** 判断当前正在执行的脚本（含已中和标记、原始 src 或调用栈兜底）是否命中阻断规则 */
++export function isScriptBlockedByPatterns(patterns: readonly RegExp[]): boolean {
++    if (!patterns.length) return false;
++    const currentScript = document.currentScript as any;
++    if (currentScript?.__BLOD_NEUTRALIZED__) return true;
++    const src = currentScript?.__BLOD_ORIGINAL_SRC__
++        || (currentScript instanceof HTMLScriptElement ? currentScript.src : '')
++        || '';
++    if (src) {
++        return patterns.some(p => p.test(src));
++    }
++    try {
++        const stack = new Error().stack || '';
++        if (stack && patterns.some(p => p.test(stack))) {
++            return true;
++        }
++    } catch { }
++    return false;
++}
++
+ class Webpack {
+     static load = false;
+     static instance: Webpack | null = null;
+     protected backup = typeof (<any>window).webpackJsonp === 'function' ? (<any>window).webpackJsonp : undefined;
+     protected blockedBackup: any;
+     protected wrapper: Function | null = null;
+-    protected isBlockedScript(): boolean {
+-        if (!blockedPatterns.length) return false;
+-        const currentScript = document.currentScript as any;
+-        if (currentScript?.__BLOD_NEUTRALIZED__) return true;
+-        const src = currentScript?.__BLOD_ORIGINAL_SRC__
+-            || (currentScript instanceof HTMLScriptElement ? currentScript.src : '')
+-            || '';
+-        if (src) {
+-            return blockedPatterns.some(p => p.test(src));
+-        }
+-        try {
+-            const stack = new Error().stack || '';
+-            if (stack && blockedPatterns.some(p => p.test(stack))) {
+-                return true;
++    protected ensureWrapper() {
++        if (this.wrapper) return this.wrapper;
++        this.wrapper = (chunkIds: any[], moreModules: any[], executeModules: any[]) => {
++            const len = moreModules.length ?? length;
++            if (len in arr) {
++                const obj = arr[len];
++                const pam = param[len];
++                for (const key in obj) {
++                    let code = moreModules[<any>key];
++                    if (code) {
++                        code = code.toString();
++                        const hooks = obj[key];
++                        for (let i = 0; i < hooks.length; i++) {
++                            code = hooks[i](code);
++                        }
++                        moreModules[<any>key] = new Function(pam[0], pam[1], pam[2], `(${code})(${pam[0]},${pam[1]},${pam[2]})`);
++                    } else {
++                        // 部分webpack此对象是类数组对象，取数组初始化时的值
++                        length = len;
++                    }
++                }
+             }
+-        } catch { }
+-        return false;
++            return this.backup(chunkIds, moreModules, executeModules);
++        };
++        return this.wrapper;
+     }
+     constructor() {
+         Webpack.load = true;
+@@ -33,7 +63,7 @@ class Webpack {
+             configurable: true,
+             set: v => {
+                 // 过滤掉外部被拦截的新版脚本（如新版 video.js / playlist.js）注册的 webpackJsonp runtime
+-                if (this.isBlockedScript()) {
++                if (blockedPatterns.length && isScriptBlockedByPatterns(blockedPatterns)) {
+                     this.blockedBackup = v;
+                     return true;
+                 }
+@@ -42,30 +72,10 @@ class Webpack {
+                 return true
+             },
+             get: () => {
+-                if (this.isBlockedScript()) {
+-                    return () => { };
++                if (blockedPatterns.length && isScriptBlockedByPatterns(blockedPatterns)) {
++                    return noop;
+                 }
+-                if (!this.backup) return this.backup;
+-                this.wrapper = (chunkIds: any[], moreModules: any[], executeModules: any[]) => {
+-                    const len = moreModules.length ?? length;
+-                    if (len in arr) {
+-                        const obj = arr[len];
+-                        const pam = param[len];
+-                        Object.entries(obj).forEach(d => {
+-                            let code = moreModules[<any>d[0]];
+-                            if (code) {
+-                                code = code.toString();
+-                                d[1].forEach(e => code = e(code));
+-                                moreModules[<any>d[0]] = new Function(pam[0], pam[1], pam[2], `(${code})(${pam[0]},${pam[1]},${pam[2]})`);
+-                            } else {
+-                                // 部分webpack此对象是类数组对象，取数组初始化时的值
+-                                length = len;
+-                            }
+-                        })
+-                    }
+-                    return this.backup(chunkIds, moreModules, executeModules);
+-                };
+-                return this.wrapper;
++                return this.backup ? this.ensureWrapper() : this.backup;
+             }
+         });
+     }
+diff --git a/src/utils/hook/xhr.ts b/src/utils/hook/xhr.ts
+index 3fd73c07..2cdfbce5 100644
+--- a/src/utils/hook/xhr.ts
++++ b/src/utils/hook/xhr.ts
+@@ -11,14 +11,23 @@ export type XMLHttpRequestResponses = {
+     status: number;
+     statusText: string;
+ };
+-const rules: [string[], Function][] = [];
++const rules = new Map<number, [string[], Function]>();
++let nextRuleId = 1;
+ const open: any = XMLHttpRequest.prototype.open;
+ (<any>XMLHttpRequest.prototype.open) = function (this: XMLHttpRequest, ...rest: XMLHttpRequestOpenParams) {
+-    const args: [method: string, url: string, async?: boolean, username?: string | null, password?: string | null] = [...rest];
+-    args[1] && rules.forEach(d => {
+-        d && d[0].every(d => args[1].includes(d)) && d[1].call(this, args);
+-    })
+-    return open.call(this, ...args);
++    if (!rules.size || !rest[1]) {
++        return open.apply(this, rest);
++    }
++    const args: XMLHttpRequestOpenParams = [...rest];
++    const url = args[1];
++    rules.forEach(d => {
++        const keys = d[0];
++        for (let i = 0; i < keys.length; i++) {
++            if (!url.includes(keys[i])) return;
++        }
++        d[1].call(this, args);
++    });
++    return open.apply(this, args);
+ }
+ /**
+  * 注册拦截修改xhr，本方法必须传入同步返回的回调函数，要使用异步回调请考虑左转`xhrhookasync`。
+@@ -29,10 +38,10 @@ const open: any = XMLHttpRequest.prototype.open;
+  * @returns 取消拦截的方法
+  */
+ export function xhrHook(url: string | string[], modifyOpen?: (args: XMLHttpRequestOpenParams) => void, modifyResponse?: (response: XMLHttpRequestResponses) => void, once = true) {
+-    let id: number;
++    const id = nextRuleId++;
+     const one = Array.isArray(url) ? url : [url];
+     const two = function (this: XMLHttpRequest, args: XMLHttpRequestOpenParams) {
+-        once && id && delete rules[id - 1];
++        once && rules.delete(id);
+         if (modifyOpen) try { modifyOpen(args) } catch (e) { debug.error("modifyOpen of xhrhook", one, e) }
+         if (modifyResponse) try {
+             this.addEventListener("readystatechange", () => {
+@@ -59,7 +68,7 @@ export function xhrHook(url: string | string[], modifyOpen?: (args: XMLHttpReque
+             })
+         } catch (e) { debug.error("modifyResponse of xhrhook", one, e) }
+     }
+-    id = rules.push([one, two]);
++    rules.set(id, [one, two]);
+     return () => { removeXhrhook(id) };
+ }
+ /**
+@@ -73,68 +82,66 @@ export function xhrHook(url: string | string[], modifyOpen?: (args: XMLHttpReque
+  * @returns 取消拦截的方法
+  */
+ xhrHook.async = (url: string | string[], condition?: (args: XMLHttpRequestOpenParams) => boolean, modifyResponse?: (args: XMLHttpRequestOpenParams) => Promise<Omit<XMLHttpRequestResponses, "status" | "statusText">>, once = true) => {
+-    let id: number, temp: [string[], Function];
++    const id = nextRuleId++;
++    let removed = false;
+     const one = Array.isArray(url) ? url : [url];
++    const applyResponse = (xhr: XMLHttpRequest, args: XMLHttpRequestOpenParams, d: Omit<XMLHttpRequestResponses, "status" | "statusText">) => {
++        Reflect.defineProperty(xhr, "response", { configurable: true, value: d.response });
++        d.responseType && setResponseType(d.responseType, xhr);
++        d.responseText && Reflect.defineProperty(xhr, "responseText", { configurable: true, value: d.responseText });
++        d.responseXML && Reflect.defineProperty(xhr, "responseXML", { configurable: true, value: d.responseXML });
++        !xhr.responseURL && Reflect.defineProperty(xhr, "responseURL", { configurable: true, value: args[1] });
++        Reflect.defineProperty(xhr, "readyState", { configurable: true, value: 4 });
++        xhr.dispatchEvent(new ProgressEvent("readystatechange"));
++        xhr.dispatchEvent(new ProgressEvent("load"));
++        xhr.dispatchEvent(new ProgressEvent("loadend"));
++    };
+     const two = function (this: XMLHttpRequest, args: XMLHttpRequestOpenParams) {
+         try {
+             if (!condition || condition(args)) {
+                 (<any>this).xhrhookTimes = (<any>this).xhrhookTimes ? (<any>this).xhrhookTimes++ : 1; // 同意实例拦截次数
+-                id && (temp = rules[id - 1]); // 临时移除同条件URL的hook，避免代理中使用了同url造成死循环
+-                delete rules[id - 1];
++                const entry = rules.get(id);
++                rules.delete(id); // 临时移除同条件URL的hook，避免代理中使用了同url造成死循环
+                 this.send = () => true; // 禁用XMLHttpRequest.send
+                 (!args[2] || args[2] === true) && (this.timeout = 0); // 禁用超时
+-                const et = setInterval(() => { this.dispatchEvent(new ProgressEvent("progress")); }, 50);
+                 Reflect.defineProperty(this, "status", { configurable: true, value: 200 });
+                 Reflect.defineProperty(this, "readyState", { configurable: true, value: 2 });
+                 this.dispatchEvent(new ProgressEvent("readystatechange"));
+-                modifyResponse ? modifyResponse(args).then(d => {
+-                    clearInterval(et);
+-                    if (d) {
+-                        Reflect.defineProperty(this, "response", { configurable: true, value: d.response });
+-                        d.responseType && setResponseType(d.responseType, this);
+-                        d.responseText && Reflect.defineProperty(this, "responseText", { configurable: true, value: d.responseText });
+-                        d.responseXML && Reflect.defineProperty(this, "responseXML", { configurable: true, value: d.responseXML });
+-                        !this.responseURL && Reflect.defineProperty(this, "responseURL", { configurable: true, value: args[1] });
+-                        Reflect.defineProperty(this, "readyState", { configurable: true, value: 4 });
+-                        this.dispatchEvent(new ProgressEvent("readystatechange"));
+-                        this.dispatchEvent(new ProgressEvent("load"));
+-                        this.dispatchEvent(new ProgressEvent("loadend"));
+-                    }
+-                }).catch(d => {
+-                    if ((<any>this).xhrhookTimes === 1) {
+-                        if (d && d.response) { // 抛出的返回值有效，作为默认值还给调用处
+-                            Reflect.defineProperty(this, "response", { configurable: true, value: d.response });
+-                            d.responseType && setResponseType(d.responseType, this);
+-                            d.responseText && Reflect.defineProperty(this, "responseText", { configurable: true, value: d.responseText });
+-                            d.responseXML && Reflect.defineProperty(this, "responseXML", { configurable: true, value: d.responseXML });
+-                            !this.responseURL && Reflect.defineProperty(this, "responseURL", { configurable: true, value: args[1] });
+-                            Reflect.defineProperty(this, "readyState", { configurable: true, value: 4 });
+-                            this.dispatchEvent(new ProgressEvent("readystatechange"));
+-                            this.dispatchEvent(new ProgressEvent("load"));
+-                            this.dispatchEvent(new ProgressEvent("loadend"));
+-                        } else { // 抛出返回值无效，通知xhr事件
+-                            this.dispatchEvent(new ProgressEvent("error"));
++                if (modifyResponse) {
++                    modifyResponse(args).then(d => {
++                        d && applyResponse(this, args, d);
++                    }).catch(d => {
++                        if ((<any>this).xhrhookTimes === 1) {
++                            if (d && d.response) { // 抛出的返回值有效，作为默认值还给调用处
++                                applyResponse(this, args, d);
++                            } else { // 抛出返回值无效，通知xhr事件
++                                this.dispatchEvent(new ProgressEvent("error"));
++                            }
++                        } else { // xhr被其他hook处理中，此处不做任何处理
++                            (<any>this).xhrhookTimes--;
+                         }
+-                    } else { // xhr被其他hook处理中，此处不做任何处理
+-                        (<any>this).xhrhookTimes--;
+-                    }
+-                    debug.error("modifyResponse of xhrhookasync", one, d);
+-                }).finally(() => {
+-                    clearInterval(et);
+-                    !once && (id = rules.push(temp)); // 恢复多次监听
+-                }) : (this.abort(), !once && (id = rules.push(temp)))
+-                clearInterval(et);
++                        debug.error("modifyResponse of xhrhookasync", one, d);
++                    }).finally(() => {
++                        !once && !removed && entry && rules.set(id, entry); // 原位恢复多次监听，避免数组无限膨胀
++                    });
++                } else {
++                    this.abort();
++                    !once && !removed && entry && rules.set(id, entry);
++                }
+             }
+         } catch (e) { debug.error("condition of xhrhook", one, e) }
+     }
+-    id = rules.push([one, two]);
+-    return () => { removeXhrhook(id) };
++    rules.set(id, [one, two]);
++    return () => {
++        removed = true;
++        removeXhrhook(id);
++    };
+ }
+ /**
+  * 注销xhrhook以节约开销，只在注册时设置了`once=false`时才需要使用本方法！ 
+  * @param id `xhrhook`注册时的返回值，一个id只允许使用一次！
+  */
+-function removeXhrhook(id: number) { id >= 0 && delete rules[id - 1]; }
++function removeXhrhook(id: number) { rules.delete(id); }
+ /**
+  * `xhrhook`高级版本，用于另外两种封装的hook方法实现不了的操作，通过modify回调理论上可以实现任何xhrhook操作。
+  * @param url 需要拦截的xhr的url匹配关键词或词组，词组间是并的关系，即必须同时满足才会触发拦截回调。
+@@ -142,13 +149,14 @@ function removeXhrhook(id: number) { id >= 0 && delete rules[id - 1]; }
+  * @returns 取消拦截的方法
+  */
+ xhrHook.ultra = (url: string | string[], modify: (this: XMLHttpRequest, xhr: XMLHttpRequest, args: XMLHttpRequestOpenParams) => void) => {
++    const iid = nextRuleId++;
+     const one = Array.isArray(url) ? url : [url];
+     const two = function (this: XMLHttpRequest, args: XMLHttpRequestOpenParams) {
+         try {
+             modify.call(this, this, args);
+         } catch (e) { debug.error("xhrhook modify", one, modify, e) }
+     }
+-    const iid = rules.push([one, two]);
++    rules.set(iid, [one, two]);
+     return () => { removeXhrhook(iid) };
+ }
+ /**
+diff --git a/src/utils/vdomtool.ts b/src/utils/vdomtool.ts
+index 864a034b..e9524bcc 100644
+--- a/src/utils/vdomtool.ts
++++ b/src/utils/vdomtool.ts
+@@ -19,9 +19,9 @@ export class VdomTool {
+     toFragment() {
+         this.scriptPromises = [];
+         const fragment = document.createDocumentFragment();
+-        this.vdom.forEach(d => {
+-            fragment.appendChild(this.createElement(d));
+-        });
++        for (let i = 0; i < this.vdom.length; i++) {
++            fragment.appendChild(this.createElement(this.vdom[i]));
++        }
+         return fragment;
+     }
+     /** 根据vdom生成真DOM（过滤script标签） */
+@@ -33,39 +33,57 @@ export class VdomTool {
+             return this.createSVG(element);
+         }
+         const node = document.createElement(element.tagName);
+-        element.props && Object.entries(element.props).forEach(d => {
+-            node.setAttribute(d[0], d[1]);
+-        });
+-        element.text && node.appendChild(document.createTextNode(<string>element.text));
+-        element.event && Object.entries(element.event).forEach(d => {
+-            node.addEventListener(...d);
+-        });
++        if (element.props) {
++            for (const key in element.props) {
++                node.setAttribute(key, element.props[key]);
++            }
++        }
++        if (element.text) {
++            node.appendChild(document.createTextNode(<string>element.text));
++        }
++        if (element.event) {
++            for (const key in element.event) {
++                node.addEventListener(key, (<any>element.event)[key]);
++            }
++        }
+         if (element.tagName === 'script') {
+             // 保障脚本依次执行
+             (<HTMLScriptElement>node).async = false;
+             if (element.props?.src) {
+                 this.scriptPromises.push(new Promise<void>(resolve => {
+-                    const done = () => resolve();
++                    let settled = false;
++                    const timer = setTimeout(done, 10000);
++                    function done() {
++                        if (settled) return;
++                        settled = true;
++                        clearTimeout(timer);
++                        resolve();
++                    }
+                     node.addEventListener('load', done, { once: true });
+                     node.addEventListener('error', done, { once: true });
+-                    setTimeout(done, 10000);
+                 }));
+             }
+         }
+-        element.children && element.children.forEach(d => {
+-            node.appendChild(this.createElement(d));
+-        });
++        if (element.children) {
++            for (let i = 0; i < element.children.length; i++) {
++                node.appendChild(this.createElement(element.children[i]));
++            }
++        }
+         return node;
+     }
+     /** svg限定生成方法 */
+     protected createSVG(element: Vdom) {
+         const node = document.createElementNS("http://www.w3.org/2000/svg", element.tagName);
+-        element.props && Object.entries(element.props).forEach(d => {
+-            node.setAttribute(d[0], d[1]);
+-        });
+-        element.children && element.children.forEach(d => {
+-            node.appendChild(this.createSVG(d));
+-        });
++        if (element.props) {
++            for (const key in element.props) {
++                node.setAttribute(key, element.props[key]);
++            }
++        }
++        if (element.children) {
++            for (let i = 0; i < element.children.length; i++) {
++                node.appendChild(this.createSVG(element.children[i]));
++            }
++        }
+         return node;
+     }
+     /** 添加为目标节点的子节点 */

@@ -344,7 +344,7 @@ class Player {
                             }
                         }
                     }
-                })
+                }, 100, 15)
             }
             user.userStatus!.danmakuProtect && this.danmakuProtect();
         });
@@ -433,11 +433,19 @@ class Player {
             ], true)
         }
     }
-    /** 备份播放器设置 */
+    /** 备份播放器设置（仅内容变更时写回存储，避免每次切页无效 IPC 写盘） */
     protected playerSettings() {
         const local = localStorage.getItem('bilibili_player_settings');
         if (local) {
-            GM.setValue('bilibili_player_settings', local);
+            try {
+                const serialized = typeof local === 'string' ? local : JSON.stringify(local);
+                if (window.sessionStorage.getItem('__blod_ps_sync') !== serialized) {
+                    window.sessionStorage.setItem('__blod_ps_sync', serialized);
+                    GM.setValue('bilibili_player_settings', local);
+                }
+            } catch {
+                GM.setValue('bilibili_player_settings', local);
+            }
         } else {
             GM.getValue('bilibili_player_settings').then(d => {
                 d && localStorage.setItem('bilibili_player_settings', d);
@@ -447,18 +455,19 @@ class Player {
     /** 正在更新播放器 */
     protected updating = false;
     /**
-     * 加载播放器
+     * 加载播放器（并行预取 jQuery 与播放器组件/样式，缩短起播冷启动耗时）
      * @param force 强制更新
      */
     async loadplayer(force = false) {
-        if (!(<any>window).jQuery) await loadScript(URLS.JQUERY);
+        const jqueryReady = (<any>window).jQuery ? Promise.resolve(true) : loadScript(URLS.JQUERY);
         try {
             if (user.userStatus!.bilibiliplayer) {
                 if (_UserScript_) {
-                    const data = await Promise.all([
+                    const dataPromise = Promise.all([
                         GM.getValue<string>('bilibiliplayer'),
                         GM.getValue<string>('bilibiliplayerstyle')
                     ]);
+                    const data = await dataPromise;
                     if (force || !data[0] || !data[1]) {
                         if (this.updating) throw new Error('一次只能运行一个更新实例！');
                         this.updating = true;
@@ -499,24 +508,28 @@ class Player {
                         GM.setValue('bilibiliplayer', data[0]);
                         GM.setValue('bilibiliplayerstyle', data[1]);
                     }
-                    (0, eval)(`${data[0]}\n//@ sourceURL=bilibiliplayer.js`);
+                    // 样式不依赖 jQuery，先注入；脚本执行前确保 jQuery 就绪
                     addCss(data[1], `bilibiliplayer-${BLOD.version}`);
+                    await jqueryReady;
+                    (0, eval)(`${data[0]}\n//@ sourceURL=bilibiliplayer.js`);
                     GM.setValue('version', BLOD.version);
 
                 } else {
-                    await Promise.all([
-                        GM.executeScript('player/video.js', true)
-                            .then(d => loadScript(d)),
-                        GM.insertCSS('player/video.css', true)
-                            .then(d => loadStyle(d))
+                    const cssDone = GM.insertCSS('player/video.css', true).then(d => loadStyle(d));
+                    const [scriptUrl] = await Promise.all([
+                        GM.executeScript('player/video.js', true),
+                        jqueryReady
                     ]);
+                    await Promise.all([loadScript(scriptUrl), cssDone]);
                 }
             } else {
+                await jqueryReady;
                 await loadScript(URLS.VIDEO);
                 addCss('.bilibili-player-video-progress-detail-img {transform: scale(0.333333);transform-origin: 0px 0px;}', 'detail-img');
             }
         } catch (e) {
             this.updating || toast.error('播放器加载失败！', '已回滚~', e)();
+            await jqueryReady.catch(() => { });
             await loadScript(URLS.VIDEO);
             addCss('.bilibili-player-video-progress-detail-img {transform: scale(0.333333);transform-origin: 0px 0px;}', 'detail-img');
         }

@@ -70,3 +70,12 @@
   2. `src/core/player.ts`：抽离 `blockModernLoadScript()`（结合 `insertScripts` 与正则匹配），提前至 `EmbedPlayer()` 中 `await oldPlayer.disconnect()` 之前同步执行，并在 `disconnect` 完成后仅清理仍在当前文档中的原新版播放器容器。
   3. `src/page/page.ts`、`src/utils/hook/webpack.ts`、`src/page/av.ts`、`src/page/list.ts`：`neutralizeOriginalScripts()` 剥离 `src` 前打标 `__BLOD_NEUTRALIZED__` / `__BLOD_ORIGINAL_SRC__`；`cleanupModernRuntime()` 扩展 `#playlist-video-app` 并解除实例与原型链 `$mount`；新增 `guardModernVue()` 精准拦截延迟到达的新版 `video.js` 写 `window.Vue = r.default`（废除 `$mount`/`$meta` 并抛错中止，不影响第三方扩展）；`Webpack` 适配中和标记、栈回溯并忽略现代 webpack 4 数组残留；补齐 `list.ts` 对 `/bfs/static/jinkela/playlist/` 与 `/bfs/seed/jinkela/short/player/` 的模式匹配。
   4. `tampermonkey/manifest.json` 升级至 `10.13.17`，通过 `npx tsc --noEmit -p chrome/tsconfig.json`、`npm run tampermonkey`、`npm run chrome` 零报错构建及 6 项竞态场景自动化验证，并按 `merge.ff=only` 直线历史提交推送至 `dev-update` 与 `master`。
+
+
+## [2026-12-12 23:08 +09:00] 全链路代码量精简、静态资产瘦身与运行热路径性能优化（v10.13.18）
+- **实测效果**：油猴产物 `tampermonkey/main.user.js` 由 `1,676.2 KB` 降至 `688.6 KB`（**-58.9%**）；Chrome 扩展 `dist/index.js` 由 `953.8 KB` 降至 `685.6 KB`（**-28.1%**）；`src/` 净减 `16,555` 行（**-36.7%**），12 个核心 `.ts` 文件净减 `442` 行（**-8.7%**，其中 `list.ts` 单文件 `-64.4%`）。
+- **改动**：
+  1. **构建与静态资产**：`tampermonkey/build.mjs` 开启 `minify: true`；双端构建加入 `esbuild` `.css`/`.html` 轻量压缩插件，`chrome/build.mjs` 补齐 `await Promise.all` 与 `target: "chrome76"`；无损压缩 `src/json/index-icon.json`（`183.1 KB -> 49.3 KB`，559 条全保留并修复 12 条 `https:https://` 错链）与 `src/json/toview.json`（`117.1 KB -> 3.8 KB`，保留 1 条维持 TS schema）；删除冗余 `src/html/list.html`。
+  2. **代码去重**：重构 `PageList extends PageAV`（`src/page/av.ts`、`src/page/list.ts`）；抽取 `webpack.ts` 公共 `isScriptBlockedByPatterns()` 合并三处脚本拦截判断；`src/core/comment.ts` 增加单例守卫防止双份初始化。
+  3. **热路径与起播提速**：`node.ts`/`xhr.ts` 改用 `Map` + 非脚本/无规则 O(1) 快速短路并移除 `xhrHook.async` 死定时器与 `rules` 无限膨胀；`webpack.ts` 缓存 `wrapper`；`page.ts` 去重 Vue 原型链遍历、移除 10 秒 50ms 轮询、`loadedCallback` 改用 `load` 事件；`vdomtool.ts` 清理脚本超时定时器并减少热循环数组分配；`element.ts` 修复 `addCss` 重复追加匿名 `<style>` 的 bug；`url.ts` 增加快速短路并将全页 `<a>` 扫描延后至 `requestIdleCallback`；`header.ts` 合并选择器、复用 `fetchEntrance()`、提前终止 `.z_top_container` 3 分钟空轮询、合并 `styleFix` 并按需还原 `indexIcon`；`player.ts` 并行预取 `jQuery` 与播放器组件/样式并去重 `playerSettings` 写盘。
+  4. **验证与发布**：`tampermonkey/manifest.json` 升级至 `10.13.18`，通过 `npx tsc --noEmit -p chrome/tsconfig.json`、`npm run tampermonkey`、`npm run chrome` 及 7 项自动化回归检查；生成插件版迁移指南 `.handoff/plugin_perf_migration_guide.md` 与纯代码补丁 `.handoff/perf_code_only.diff`，并按 `merge.ff=only` 直线历史提交推送至 `dev-update` 与 `master`。
