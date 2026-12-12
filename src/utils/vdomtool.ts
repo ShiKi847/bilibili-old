@@ -1,3 +1,4 @@
+import { URLS } from "../io/urls";
 import { debug } from "./debug";
 import { htmlVnode, normalizeVdom, Vdom } from "./htmlvnode";
 
@@ -34,8 +35,13 @@ export class VdomTool {
         }
         const node = document.createElement(element.tagName);
         if (element.props) {
+            const isScript = element.tagName === 'script';
             for (const key in element.props) {
-                node.setAttribute(key, element.props[key]);
+                const rawVal = element.props[key];
+                const val = (isScript && key === 'src' && rawVal === '//static.hdslb.com/js/jquery.min.js')
+                    ? URLS.JQUERY
+                    : rawVal;
+                node.setAttribute(key, val);
             }
         }
         if (element.text) {
