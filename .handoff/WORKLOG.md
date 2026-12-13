@@ -79,3 +79,18 @@
   2. **代码去重**：重构 `PageList extends PageAV`（`src/page/av.ts`、`src/page/list.ts`）；抽取 `webpack.ts` 公共 `isScriptBlockedByPatterns()` 合并三处脚本拦截判断；`src/core/comment.ts` 增加单例守卫防止双份初始化。
   3. **热路径与起播提速**：`node.ts`/`xhr.ts` 改用 `Map` + 非脚本/无规则 O(1) 快速短路并移除 `xhrHook.async` 死定时器与 `rules` 无限膨胀；`webpack.ts` 缓存 `wrapper`；`page.ts` 去重 Vue 原型链遍历、移除 10 秒 50ms 轮询、`loadedCallback` 改用 `load` 事件；`vdomtool.ts` 清理脚本超时定时器并减少热循环数组分配；`element.ts` 修复 `addCss` 重复追加匿名 `<style>` 的 bug；`url.ts` 增加快速短路并将全页 `<a>` 扫描延后至 `requestIdleCallback`；`header.ts` 合并选择器、复用 `fetchEntrance()`、提前终止 `.z_top_container` 3 分钟空轮询、合并 `styleFix` 并按需还原 `indexIcon`；`player.ts` 并行预取 `jQuery` 与播放器组件/样式并去重 `playerSettings` 写盘。
   4. **验证与发布**：`tampermonkey/manifest.json` 升级至 `10.13.18`，通过 `npx tsc --noEmit -p chrome/tsconfig.json`、`npm run tampermonkey`、`npm run chrome` 及 7 项自动化回归检查；生成插件版迁移指南 `.handoff/plugin_perf_migration_guide.md` 与纯代码补丁 `.handoff/perf_code_only.diff`，并按 `merge.ff=only` 直线历史提交推送至 `dev-update` 与 `master`。
+
+
+## [2026-12-12 23:54 +09:00] 修复旧版 jQuery CDN 超时导致的白屏问题（v10.13.19 / 3b9972d4）
+- **根因**：`//static.hdslb.com/js/jquery.min.js` 在部分网络及无缓存环境下长期超时挂起；旧版 HTML 模板中的该外链经 `VdomTool` 设为 `async = false` 顺序执行后，会直接卡死阻塞后续脚本与整页渲染导致白屏。
+- **改动**：
+  1. `src/io/urls.ts`：将 `URLS.JQUERY` 改为 `URLS.P_AUTO + URLS.D_S1 + '/bfs/static/jinkela/long/js/jquery/jquery1.7.2.min.js'`。
+  2. `src/utils/vdomtool.ts`：引入 `URLS`，在 `createElement()` 设置属性时对 `script[src="//static.hdslb.com/js/jquery.min.js"]` 自动重定向为 `URLS.JQUERY`。
+  3. `tampermonkey/manifest.json` 升级至 `10.13.19`，通过 `npx tsc --noEmit -p chrome/tsconfig.json`、`npm run tampermonkey`、`npm run chrome` 及外层/内层 `MODULES` 语法校验，并按 `--ff-only` 直线同步推送至 `origin/dev-update` 与 `origin/master`（commit `3b9972d4`）。
+
+
+## [2026-12-13 12:23 +09:00] 修复视频页播放量/弹幕量/硬币数/收藏数显示为 `--` 问题（v10.13.20）
+- **根因**：`v10.13.18` 将 `PageAV.handleDetailData()` 中的 `/x/web-interface/archive/stat?` hook 改为延迟 `JSON.stringify(stat)`，但 `const stat = res.data.View.stat || {}` 未浅拷贝；旧版 `video.b1b7706abd590dd295794f540f7669a5d8d978b3.js` 的 `loadVideoData` 收到 `view/detail` 后会原地将 `View.stat` 的 `view`/`danmaku`/`coin`/`favorite`/`share` 覆写为 `"--"`，导致 `checkoutCacheData()` 请求到的统计数据全为 `"--"`。
+- **改动**：
+  1. `src/page/av.ts`：`handleDetailData()` 改为 `const stat = res.data.View.stat ? { ...res.data.View.stat } : {};` 浅拷贝快照，并与插件仓 `d:\Desktop\bilibili_old_ext`（`v1.1.1`）同步修复。
+  2. `tampermonkey/manifest.json` 升级至 `10.13.20`，通过 `npx tsc --noEmit -p chrome/tsconfig.json`、`npm run tampermonkey`、`npm run chrome` 及外层/内层 `MODULES` 语法校验，并按 `--ff-only` 直线同步推送至 `origin/dev-update` 与 `origin/master`。
