@@ -842,8 +842,8 @@ export class Header {
     }
     protected loadOldFooter(target?: HTMLElement) {
         addElement('div', { class: "footer bili-footer report-wrap-module" }, document.body, undefined, undefined, target);
-        ((<any>window).jQuery ? Promise.resolve() : loadScript("//static.hdslb.com/js/jquery.min.js"))
-            .then(() => loadScript("//static.hdslb.com/common/js/footer.js"))
+        ((<any>window).jQuery ? Promise.resolve() : loadScript(URLS.JQUERY))
+            .then(() => loadScript(URLS.FOOTER))
             .then(() => {
                 target && (target.style.display = 'none');
                 this.styleClear();
