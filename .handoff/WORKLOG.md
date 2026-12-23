@@ -94,3 +94,19 @@
 - **改动**：
   1. `src/page/av.ts`：`handleDetailData()` 改为 `const stat = res.data.View.stat ? { ...res.data.View.stat } : {};` 浅拷贝快照，并与插件仓 `d:\Desktop\bilibili_old_ext`（`v1.1.1`）同步修复。
   2. `tampermonkey/manifest.json` 升级至 `10.13.20`，通过 `npx tsc --noEmit -p chrome/tsconfig.json`、`npm run tampermonkey`、`npm run chrome` 及外层/内层 `MODULES` 语法校验，并按 `--ff-only` 直线同步推送至 `origin/dev-update` 与 `origin/master`。
+
+
+## [2026-12-22 12:54 +09:00] 修复历史记录页白屏加载卡死与失效 CDN 外链阻塞问题（v10.13.21 / bf62c5e9）
+- **根因**：① 全仓 16 个旧版模板中唯独 `src/html/history.html` 写了 `https://static.hdslb.com/js/jquery.min.js`，绕过 `vdomtool.ts` 的 `=== '//static.hdslb.com/js/jquery.min.js'` 替换；`static.hdslb.com` 挂起 11.8s+ 返回 502/ORB 且 `VdomTool` 默认 `async = false`，堵死整条脚本执行队列；② 同域失效的 `footer.js` 排在主脚本之前造成二次阻塞，`favicon.ico` 持续 pending；③ `history.html` 加载 2MB `header-v2/header.js` 导致重复顶栏，`PageHistory` 缺少新版脚本门禁，且 `archive()` 中 `new URL(args[1])` 未传 base URL 导致「纯视频历史记录」静默抛错失效。
+- **改动**：
+  1. `src/io/urls.ts`、`src/utils/vdomtool.ts`、`src/page/header.ts`：新增 `URLS.FOOTER`（`//s1.hdslb.com/bfs/seed/jinkela/footer-v2/footer.js`），将 `vdomtool.ts` 升级为协议无关正则统一替换 `jquery.min.js` 与 `footer.js`，`Header.loadOldFooter()` 改用 `URLS.JQUERY` 与 `URLS.FOOTER`。
+  2. `src/html/history.html`、`src/page/history.ts`、`src/index.ts`：替换为 `s1.hdslb.com` 有效脚本并将 `footer.js` 后置、切换经典 `header/header.js` 与 `//www.bilibili.com/favicon.ico`；补齐历史记录页早期脚本门禁（`earlyGateKept`）与 `neutralizeScriptPatterns`、修正标题与 `new URL(args[1], location.href)`；并与 `d:\Desktop\bilibili_old_ext`（`v1.1.2`）同步修复。
+  3. `tampermonkey/manifest.json` 升级至 `10.13.21`，通过 `npx tsc --noEmit -p chrome/tsconfig.json`、`npm run tampermonkey`、`npm run chrome` 及外层/内层 `MODULES` 语法校验，并按 `--ff-only` 直线同步推送至 `origin/dev-update` 与 `origin/master`（commit `bf62c5e9`）。
+
+
+## [2026-12-23 22:36 +09:00] 修复搜索页首屏先闪现“顶栏 + 页脚顶到上方”再显示搜索结果的问题（双仓同步，待提交）
+- **根因**：`v10.13.21` 将 `static.hdslb.com/common/js/footer.js` 全局重定向至高速的 `s1.hdslb.com/bfs/seed/jinkela/footer-v2/footer.js`；旧版 `search.js` 在 `window.__INITIAL_STATE__` 为空时需先异步等待 `x/web-interface/search/all/v2` 返回才执行 `app.$mount('#search-app')`，期间 `#search-app` 高度为 `0`；而 `footer-v2/footer.js` 立即把 `.footer.bili-footer` 替换为 `.international-footer`，使 `search.0.css` 原有 `.bili-footer { display: none }` 失效，导致 456px 页脚顶在顶栏下方闪现约 600ms。同时 `PageSearch` 缺少新版脚本门禁、`this.style()` 位于 `updateDom()` 之前、`favicon.ico` 仍指向 `static.hdslb.com`，且海外 `/zh-Hans/all` 路径会导致旧版路由失配空白。
+- **改动**：
+  1. `src/html/search.html`：`<head>` 内联 0ms CSS 在 `#search-app` 未被替换（或 `#server-search-app:empty`）时隐藏 `.international-footer`/`.bili-footer`，挂载后自动显示底部页脚；`favicon.ico` 与 `jquery`/`footer.js` 直指 `www.bilibili.com` 与 `s1.hdslb.com`。
+  2. `src/page/search.ts`、`src/index.ts`：补齐 `isInitialSearchPage` 早期门禁（统一 `earlyGateKept` 放行）与 `neutralizeScriptPatterns`（拦 `laputa-search`/`laputa-header`/`laputa-footer`/`b-mirror`）；`this.style()` 移至 `updateDom()` 之后；`location()` 同步剥离 `/zh-[a-z]+` 语言前缀；与 `d:\Desktop\bilibili_old_ext` 双仓同步修复。
+  3. 通过 `npx tsc --noEmit -p chrome/tsconfig.json`、`npm run tampermonkey`、`npm run chrome`、`node --check` 与内层 `MODULES` `new Function("GM", MODULES)` 语法校验，并在扩展仓通过无头 Edge CDP 与 `cua-driver` 实机登录态复测。改动暂留本地工作区待用户确认提交。
